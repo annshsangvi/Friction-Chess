@@ -1,0 +1,12 @@
+.venv/
+.venv312/
+v2/.venv312/
+v2/maia2_models/
+*.pt
+__pycache__/
+v2/results/
+.DS_Store
+*.pgn
+*_profile.json
+v2/results/
+*.pt
