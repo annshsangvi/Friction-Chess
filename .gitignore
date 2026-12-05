@@ -10,3 +10,20 @@ v2/results/
 *_profile.json
 v2/results/
 *.pt
+# players' data, never commit
+*.pgn
+*_profile.json
+elite_data/
+elite_games.jsonl
+results/
+cache/
+# models and environments
+*.pt
+maia2_models/
+.venv*/
+venv/
+# python and zips
+__pycache__/
+*.pyc
+*.zip
+.DS_Store

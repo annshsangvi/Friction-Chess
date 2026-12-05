@@ -41,6 +41,41 @@ def pct(xs, q):
     return xs[min(len(xs) - 1, int(q * len(xs)))] if xs else float("nan")
 
 
+MATE_THRESHOLD = 9_000   # |cp| at or above this is a mate score (MATE_CP - plies)
+
+
+def summarise_losses(rows):
+    """Win-% loss is the headline (bounded, so a missed mate in a won position counts ~0).
+    Centipawn stats use only positions where neither side's score is a mate score;
+    mate positions are counted separately."""
+    def is_mate(cp):
+        return abs(cp) >= MATE_THRESHOLD
+    W = [r["loss_wp"] for r in rows]
+    plain = [r for r in rows if not is_mate(r["best_cp"]) and not is_mate(r["chosen_cp"])]
+    L = [r["loss_cp"] for r in plain]
+    mate_rows = [r for r in rows if is_mate(r["best_cp"]) or is_mate(r["chosen_cp"])]
+    return {
+        "avg_loss_win_pct": round(100 * statistics.mean(W), 2),
+        "median_loss_win_pct": round(100 * statistics.median(W), 2),
+        "p95_loss_win_pct": round(100 * pct(W, 0.95), 2),
+        "worst_loss_win_pct": round(100 * max(W), 2),
+        "share_loss_over_3_win_pct": round(sum(w > 0.03 for w in W) / len(W), 3),
+        "share_loss_over_10_win_pct": round(sum(w > 0.10 for w in W) / len(W), 3),
+        "non_mate_positions": len(plain),
+        "avg_loss_cp_non_mate": round(statistics.mean(L), 1) if L else None,
+        "median_loss_cp_non_mate": statistics.median(L) if L else None,
+        "p95_loss_cp_non_mate": pct(L, 0.95) if L else None,
+        "worst_loss_cp_non_mate": max(L) if L else None,
+        "share_loss_over_50cp_non_mate": round(sum(l > 50 for l in L) / len(L), 3) if L else None,
+        "mate_positions": len(mate_rows),
+        "mate_kept": sum(is_mate(r["best_cp"]) and r["best_cp"] > 0 and r["chosen_cp"] >= MATE_THRESHOLD for r in mate_rows),
+        "mate_missed_still_winning": sum(r["best_cp"] >= MATE_THRESHOLD and not is_mate(r["chosen_cp"]) and r["chosen_cp"] > 0 for r in mate_rows),
+        "mate_missed_not_winning": sum(r["best_cp"] >= MATE_THRESHOLD and r["chosen_cp"] <= 0 for r in mate_rows),
+        "walked_into_mate": sum(r["chosen_cp"] <= -MATE_THRESHOLD and r["best_cp"] > -MATE_THRESHOLD for r in mate_rows),
+        "already_getting_mated": sum(r["best_cp"] <= -MATE_THRESHOLD for r in mate_rows),
+    }
+
+
 def sample(positions, n, seed):
     random.Random(seed).shuffle(positions)
     return positions[:n]
@@ -62,6 +97,7 @@ def soundness(args, ev, opp):
         chosen_c = next(c for c in d.candidates if c.uci == d.move.uci())
         rows.append({
             "fen": p.fen, "chosen": d.san, "sf_best_deep": board.san(deep.move),
+            "best_cp": deep.cp, "chosen_cp": chosen_cp,
             "loss_cp": max(0, deep.cp - chosen_cp),
             "loss_wp": max(0.0, win_prob(deep.cp) - win_prob(chosen_cp)),
             "deviates": d.move != deep.move,
@@ -69,15 +105,10 @@ def soundness(args, ev, opp):
             "blunder_chosen": chosen_c.blunder_prob, "blunder_sf_move": best_c.blunder_prob,
             "seconds": d.seconds})
         if i % 10 == 0 or i == len(pos):
-            print(f"  {i}/{len(pos)}  avg loss {statistics.mean(r['loss_cp'] for r in rows):.1f}cp")
-    L = [r["loss_cp"] for r in rows]; W = [r["loss_wp"] for r in rows]
+            print(f"  {i}/{len(pos)}  avg loss {100 * statistics.mean(r['loss_wp'] for r in rows):.2f} win%")
     summary = {
         "positions": len(rows),
-        "avg_loss_cp": round(statistics.mean(L), 1), "median_loss_cp": statistics.median(L),
-        "p95_loss_cp": pct(L, 0.95), "worst_loss_cp": max(L),
-        "avg_loss_wp_pct": round(100 * statistics.mean(W), 2), "worst_loss_wp_pct": round(100 * max(W), 2),
-        "share_loss_over_50cp": round(sum(l > 50 for l in L) / len(L), 3),
-        "share_loss_over_100cp": round(sum(l > 100 for l in L) / len(L), 3),
+        **summarise_losses(rows),
         "deviates_from_sf_best": round(sum(r["deviates"] for r in rows) / len(rows), 3),
         "avg_predicted_gain_pct_chosen": round(100 * statistics.mean(r["gain_chosen"] for r in rows), 2),
         "avg_predicted_gain_pct_sf_move": round(100 * statistics.mean(r["gain_sf_move"] for r in rows), 2),

@@ -124,3 +124,17 @@ def test_personal_book_blends_counts_with_prior():
     d = book.predict(b)
     assert sum(d.values()) == pytest.approx(1)
     assert d[chess.Move.from_uci("g2g4")] == pytest.approx((4 + 4 / 20) / 8)
+
+
+def test_loss_summary_separates_mate_scores():
+    from benchmark_v2 import summarise_losses
+    rows = [
+        # missed a mate in a won position: huge "cp loss", ~0 win% loss
+        {"best_cp": 9990, "chosen_cp": 2200, "loss_cp": 7790, "loss_wp": win_prob(9990) - win_prob(2200)},
+        {"best_cp": 30, "chosen_cp": 10, "loss_cp": 20, "loss_wp": win_prob(30) - win_prob(10)},
+        {"best_cp": 0, "chosen_cp": 0, "loss_cp": 0, "loss_wp": 0.0},
+    ]
+    s = summarise_losses(rows)
+    assert s["mate_positions"] == 1 and s["mate_missed_still_winning"] == 1
+    assert s["non_mate_positions"] == 2 and s["worst_loss_cp_non_mate"] == 20
+    assert s["worst_loss_win_pct"] < 2

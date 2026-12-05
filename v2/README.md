@@ -45,6 +45,8 @@ python benchmark_v2.py calibration --player AV959 --pgn ../AV959_combined.pgn -n
 python benchmark_v2.py soundness   --player AV959 --pgn ../AV959_combined.pgn -n 200 --device mps
 ```
 Add `--checkpoint …` to compare fine-tuned vs base. Results go to `results/*.json`.
+Soundness headline is **win-% loss** (`avg_loss_win_pct` etc.). Centipawn stats (`*_cp_non_mate`) skip positions
+where either score is a forced mate, because mate counts as ~10,000cp; those are counted under `mate_*`.
 
 ## Files
 | file | what |
