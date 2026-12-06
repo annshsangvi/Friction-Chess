@@ -26,4 +26,6 @@ venv/
 __pycache__/
 *.pyc
 *.zip
-.DS_Store
+.DS_Store# benchmark data and results (TWIC is personal use only)
+bench_data/
+bench_results/
