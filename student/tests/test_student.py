@@ -224,3 +224,12 @@ def test_lichess_parsing_and_filters():
     stream = io.StringIO(ok + pgn_text(GAME_SAN, clocks=False) + ok.replace("abcd1234", "zzzz9999"))
     games = lichess_games.collect(stream, 10, 2000)
     assert [x["id"] for x in games] == ["abcd1234", "zzzz9999"] or len(games) == 0  # short games filtered by min_plies default
+
+
+def test_load_labels_shares_one_array_per_shard(tmp_path):
+    lab = tmp_path / "labels"; lab.mkdir()
+    p = np.zeros((6, 256), np.float16); w = np.zeros((6, 3), np.float16)
+    np.savez(lab / "shard_00000.npz", gid=np.array(["a", "b"]), count=np.array([2, 4]), p=p, wdl=w)
+    out = dataset.load_labels(lab)
+    assert out["a"][0].base is out["b"][0].base and out["a"][0].base is not None   # no per-game copies of the shard
+    assert out["a"][0].shape == (2, 256) and out["b"][1].shape == (4, 3)

@@ -20,9 +20,12 @@ def load_labels(label_dir):
     out = {}
     for f in sorted(Path(label_dir).glob("shard_*.npz")):
         z = np.load(f)
+        # read each array ONCE per shard: z["p"] re-reads the file on every access, and a slice of a fresh array keeps
+        # that whole array alive (250 games x 30 shards of full copies filled 30 GB of RAM in the first pilot run)
+        P, W = z["p"], z["wdl"]
         lo = 0
         for gid, c in zip(z["gid"], z["count"]):
-            out[str(gid)] = (z["p"][lo: lo + c], z["wdl"][lo: lo + c])
+            out[str(gid)] = (P[lo: lo + c], W[lo: lo + c])
             lo += c
     return out
 
