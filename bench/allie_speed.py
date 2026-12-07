@@ -89,45 +89,43 @@ def load(repo, device, dtype, threads, experts, backend=None):
 MODE = {"autocast": False}
 
 
-def find_modules(obj, depth=4, seen=None):
-    """Top-most torch Modules reachable from obj through attributes (Allie hides its net a few levels down)."""
-    import torch
-    seen = seen if seen is not None else set()
-    found = []
-    if id(obj) in seen or depth < 0: return found
-    seen.add(id(obj))
-    if isinstance(obj, torch.nn.Module): return [obj]
-    for v in (vars(obj).values() if hasattr(obj, "__dict__") else []):
-        if isinstance(v, (str, int, float, bool, type(None))): continue
-        found += find_modules(v, depth - 1, seen)
-    return found
+def inner(m):
+    """Allie's AllieModel wraps .allie (api.Allie) whose .model is the plain-Python Model holding the weights."""
+    return m.allie, m.allie.model
 
 
-def cast_all(m, dtype):
+def convert_bf16_to_fp16(net):
+    """Weights live in dicts/lists of plain tensors, not nn.Parameters, so nn.Module.to() cannot reach them."""
     import torch
-    mods = find_modules(m)
-    for mod in mods:
-        torch.nn.Module.to(mod, dtype)   # base-class .to(): bypasses Allie's NotImplementedError override
-    return len(mods)
+    n = [0]
+    def conv(x):
+        if isinstance(x, torch.Tensor) and x.dtype == torch.bfloat16:
+            n[0] += 1; return x.to(torch.float16)
+        if isinstance(x, dict): return {k: conv(v) for k, v in x.items()}
+        if isinstance(x, list): return [conv(v) for v in x]
+        if isinstance(x, tuple): return tuple(conv(v) for v in x)
+        return x
+    for k, v in list(vars(net).items()):
+        if k in ("graphs", "fast", "dtype", "device"): continue
+        setattr(net, k, conv(v))
+    net.dtype = torch.float16
+    net.graphs = None; net.fast = None      # CUDA-graph pools were allocated in bf16: use the PyTorch path
+    return n[0]
 
 
 def cast_fp16(m):
-    """Load was BF16; cast the weights to FP16 by hand. If one prediction then fails (custom BF16-only
-    kernels or cache dtype), undo and fall back to running BF16 weights under fp16 autocast."""
-    import torch
-    print(f"cast {cast_all(m, torch.float16)} module(s) to fp16")
+    """Real FP16: convert every bf16 tensor of the inner Model, switch it to the plain PyTorch path
+    (the CUDA-graph fast path was built for bf16), then check one prediction runs."""
+    api, net = inner(m)
+    n = convert_bf16_to_fp16(net)
+    api.sessions = []
+    print(f"converted {n} tensors to fp16 (model.dtype now {net.dtype}); graphs/fast disabled -> PyTorch path")
+    if n == 0:
+        raise SystemExit("no bf16 tensors found to convert: Allie's internals differ from what this script expects")
     try:
-        pred(m, builtin_pos())
-        print("fp16 weights: forward works")
+        pred(m, builtin_pos()); print("fp16: forward works")
     except Exception as e:
-        print(f"fp16 weights FAILED ({type(e).__name__}: {str(e)[:200]}); back to bf16 + fp16 autocast")
-        cast_all(m, torch.bfloat16)
-        MODE["autocast"] = True
-        try:
-            pred(m, builtin_pos()); print("fp16 autocast: forward works")
-        except Exception as e2:
-            raise SystemExit(f"FP16 not possible with this Allie build ({type(e2).__name__}: {str(e2)[:300]}). "
-                             "Run the bf16 and --backend torch cells instead and judge Gate A from those.")
+        raise SystemExit(f"FP16 forward failed ({type(e).__name__}: {str(e)[:300]}). Judge Gate A from the bf16 cells.")
 
 
 def builtin_pos():
@@ -138,13 +136,12 @@ def builtin_pos():
 def describe(m):
     import torch
     print("type:", type(m).__module__, type(m).__name__)
-    print("public methods:", sorted(a for a in dir(m) if not a.startswith("_") and callable(getattr(m, a, None)))[:60])
-    dts = {}
-    for v in find_modules(m):
-        if True:
-            for p in v.parameters():
-                dts[str(p.dtype)] = dts.get(str(p.dtype), 0) + p.numel()
-    print("parameter dtypes (count):", dts)
+    try:
+        api, net = inner(m)
+        print("inner:", type(api).__name__, type(net).__name__, "dtype", net.dtype, "fast", type(net.fast).__name__,
+              "graphs", type(net.graphs).__name__)
+    except Exception as e:
+        print("could not reach m.allie.model:", e)
 
 
 def sync():
@@ -201,6 +198,53 @@ def run_speed(m, pos, game):
     return res
 
 
+def run_batch(m, pos, sizes=(1, 8, 16, 32)):
+    """True batching with Allie's own step(): capture the real (ids, feats, boards) tensors that predict()
+    feeds the model for each position, then run N games in ONE step() call.
+      batched_prefill_ms_per_pos: N whole games from scratch (what the search does for new lines)
+      batched_decode_ms_per_pos : N games that each add one token on top of a cached prefix (siblings/next moves)"""
+    import sys, torch
+    api, net = inner(m)
+    mod = sys.modules[type(net).__module__]
+    Cache, step = mod.Cache, mod.step
+    apimod = sys.modules[type(api).__module__]
+    grabbed = []
+    orig = apimod.step
+    def spy(model, items, *a, **k):
+        grabbed.append([(ids.clone(), f.clone(), b.clone()) for _, ids, f, b in items])
+        return orig(model, items, *a, **k)
+    apimod.step = spy
+    try:
+        for p in pos:
+            api.sessions = []              # force a from-scratch prefill so the whole game is captured
+            pred(m, p)
+    finally:
+        apimod.step = orig
+    games = [g[0] for g in grabbed]       # (ids, feats, boards) of the full game
+    games = [g for g in games if g[0].numel() >= 2]
+    out = {"captured_games": len(games)}
+    caches = {}
+    for n in sizes:
+        gs = (games * (n // max(len(games), 1) + 1))[:n]
+        if len(gs) < n: continue
+        try:
+            cs = [Cache(net) for _ in range(n)]
+            def prefill():
+                for c in cs: c.truncate(0)
+                return step(net, [(c, g[0], g[1], g[2]) for c, g in zip(cs, gs)])
+            prefill(); _, ms = timeit(prefill)
+            out[f"prefill_{n}_ms_per_pos"] = round(ms / n, 2)
+            def decode():
+                for c, g in zip(cs, gs): c.truncate(g[0].numel() - 1)
+                return step(net, [(c, g[0][-1:], g[1][-1:], g[2][-1:]) for c, g in zip(cs, gs)])
+            decode(); _, ms = timeit(decode)
+            out[f"decode_{n}_ms_per_pos"] = round(ms / n, 2)
+            out["graphs_active"] = net.graphs is not None
+        except Exception as e:
+            out[f"batch_{n}_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    return out
+
+
 def gate(res, device):
     if device == "cuda":
         b = res.get("batched_ms_per_pos")
@@ -236,6 +280,14 @@ def main(argv=None):
         if a.device == "cuda":
             res["gpu"] = torch.cuda.get_device_name(0); res["cuda_peak_mb"] = round(torch.cuda.max_memory_allocated() / 1e6)
     except Exception: pass
+    if a.device == "cuda":
+        try:
+            res["batch"] = run_batch(m, pos)
+            ks = [v for k, v in res["batch"].items() if k.startswith("decode_") and not k.endswith("error")]
+            pk = [v for k, v in res["batch"].items() if k.startswith("prefill_") and not k.endswith("error")]
+            if ks: res["batched_ms_per_pos"] = min(ks + pk)   # best batched cost per position
+        except Exception as e:
+            res["batch"] = {"error": f"{type(e).__name__}: {str(e)[:300]}"}
     res["gate"] = gate(res, a.device)
 
     if a.compare_to:
