@@ -97,19 +97,29 @@ def inner(m):
 def convert_bf16_to_fp16(net):
     """Weights live in dicts/lists of plain tensors, not nn.Parameters, so nn.Module.to() cannot reach them."""
     import torch
+    import gc
+    net.graphs = None; net.fast = None   # free the bf16 CUDA-graph pools FIRST (several GB), PyTorch path from here
+    gc.collect(); torch.cuda.empty_cache()
     n = [0]
-    def conv(x):
-        if isinstance(x, torch.Tensor) and x.dtype == torch.bfloat16:
-            n[0] += 1; return x.to(torch.float16)
-        if isinstance(x, dict): return {k: conv(v) for k, v in x.items()}
-        if isinstance(x, list): return [conv(v) for v in x]
-        if isinstance(x, tuple): return tuple(conv(v) for v in x)
+    def conv(x):   # in place, one tensor at a time: the bf16 original is freed as soon as its fp16 copy exists
+        if isinstance(x, torch.Tensor):
+            if x.dtype != torch.bfloat16: return x
+            n[0] += 1
+            y = x.to(torch.float16); del x
+            if n[0] % 20 == 0: torch.cuda.empty_cache()
+            return y
+        if isinstance(x, dict):
+            for k in list(x): x[k] = conv(x[k])
+        elif isinstance(x, list):
+            for i in range(len(x)): x[i] = conv(x[i])
+        elif isinstance(x, tuple):
+            return tuple(conv(v) for v in x)
         return x
     for k, v in list(vars(net).items()):
         if k in ("graphs", "fast", "dtype", "device"): continue
         setattr(net, k, conv(v))
+    torch.cuda.empty_cache()
     net.dtype = torch.float16
-    net.graphs = None; net.fast = None      # CUDA-graph pools were allocated in bf16: use the PyTorch path
     return n[0]
 
 
