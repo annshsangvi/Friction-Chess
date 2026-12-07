@@ -65,6 +65,10 @@ def load(repo, device, dtype, threads, experts, backend=None):
     import torch
     from transformers import AutoModel
     kw = {"device": device}
+    if device == "cuda" and dtype == "fp16":
+        # FP16 on a 15 GB T4: build the bf16 model on the CPU (RAM is plentiful), convert there, then move to the GPU
+        kw = {"device": "cpu", "int8": False, "backend": "torch", "dtype": torch.bfloat16}
+        backend = None
     if device == "cpu":
         kw["int8"] = dtype != "bf16"   # CPU default and the Mac path: int8; --dtype bf16 keeps BF16
         if threads: kw["threads"] = threads
@@ -79,7 +83,7 @@ def load(repo, device, dtype, threads, experts, backend=None):
         cls = Allie.from_pretrained
     except ImportError:
         cls = lambda r, **k: AutoModel.from_pretrained(r, trust_remote_code=True, **k)
-    m = cls(repo, **kw)   # Allie's loader accepts only bf16/fp32 and blocks .to(): FP16 is cast by hand below
+    m = cls(repo, **kw)   # Allie's loader accepts only bf16/fp32 and blocks .to(): FP16 is converted by hand below
     print(f"loaded {repo} in {time.perf_counter() - t:.0f}s, kwargs={kw}")
     if device == "cuda" and dtype == "fp16":
         cast_fp16(m)
@@ -94,7 +98,7 @@ def inner(m):
     return m.allie, m.allie.model
 
 
-def convert_bf16_to_fp16(net):
+def convert_bf16_to_fp16(net, device="cuda"):
     """Weights live in dicts/lists of plain tensors, not nn.Parameters, so nn.Module.to() cannot reach them."""
     import torch
     import gc
@@ -103,11 +107,8 @@ def convert_bf16_to_fp16(net):
     n = [0]
     def conv(x):   # in place, one tensor at a time: the bf16 original is freed as soon as its fp16 copy exists
         if isinstance(x, torch.Tensor):
-            if x.dtype != torch.bfloat16: return x
-            n[0] += 1
-            y = x.to(torch.float16); del x
-            if n[0] % 20 == 0: torch.cuda.empty_cache()
-            return y
+            n[0] += x.dtype == torch.bfloat16
+            return x.to(device=device, dtype=torch.float16) if x.dtype == torch.bfloat16 else x.to(device)
         if isinstance(x, dict):
             for k in list(x): x[k] = conv(x[k])
         elif isinstance(x, list):
@@ -119,7 +120,7 @@ def convert_bf16_to_fp16(net):
         if k in ("graphs", "fast", "dtype", "device"): continue
         setattr(net, k, conv(v))
     torch.cuda.empty_cache()
-    net.dtype = torch.float16
+    net.dtype = torch.float16; net.device = torch.device(device)
     return n[0]
 
 
