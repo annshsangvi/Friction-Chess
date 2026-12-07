@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy, math, time
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -10,9 +11,20 @@ import torch.nn.functional as F
 from .model import make, n_params
 
 
-def to_device(split, device):
-    d = {k: torch.as_tensor(v) for k, v in split.items() if k != "gid"}
-    return {k: v.to(device) for k, v in d.items()}
+def to_device(split, device, chunk=200_000):
+    """Copy a split to the device in chunks (works for memory-mapped arrays without loading them into RAM)."""
+    out = {}
+    for k, v in split.items():
+        if k == "gid":
+            continue
+        if isinstance(v, np.memmap):
+            t = torch.empty(v.shape, dtype=getattr(torch, np.dtype(v.dtype).name), device=device)
+            for i in range(0, len(v), chunk):
+                t[i: i + chunk] = torch.from_numpy(np.array(v[i: i + chunk])).to(device)
+            out[k] = t
+        else:
+            out[k] = torch.as_tensor(np.ascontiguousarray(v)).to(device)
+    return out
 
 
 def legal_logits(policy, legal):
@@ -77,7 +89,8 @@ def teacher_scores(data):
     return {"top1": 100 * (p.argmax(1) == t).float().mean().item(), "logloss": -pt.log().mean().item(), "n": len(t)}
 
 
-def train(splits, mode, preset="s6", epochs=8, bs=512, lr=1e-3, a=0.7, T=1.0, device="cuda", seed=0, log=print, **kw):
+def train(splits, mode, preset="s6", epochs=8, bs=512, lr=1e-3, a=0.7, T=1.0, device="cuda", seed=0, log=print,
+          ckpt=None, save_model=None, log_every=2000, **kw):
     torch.manual_seed(seed)
     dev = torch.device(device)
     tr, va, te = (to_device(splits[k], dev) for k in ("train", "val", "test"))
@@ -91,8 +104,13 @@ def train(splits, mode, preset="s6", epochs=8, bs=512, lr=1e-3, a=0.7, T=1.0, de
         opt, lambda s: (s + 1) / warm if s < warm else 0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * (s - warm) / max(1, total - warm))))
     amp = dev.type == "cuda"
     scaler = torch.amp.GradScaler(enabled=amp)
-    best, best_state, t0 = None, None, time.time()
-    for ep in range(epochs):
+    best, best_state, t0, start = None, None, time.time(), 0
+    if ckpt and Path(ckpt).exists():          # resume a stopped run (Kaggle session ended)
+        c = torch.load(ckpt, map_location=dev)
+        model.load_state_dict(c["model"]); opt.load_state_dict(c["opt"]); sched.load_state_dict(c["sched"])
+        scaler.load_state_dict(c["scaler"]); best, best_state, start = c["best"], c["best_state"], c["epoch"]
+        log(f"[{mode}] resumed from {ckpt} after epoch {start}")
+    for ep in range(start, epochs):
         model.train()
         perm = torch.randperm(n, device=dev)
         tot = 0.0
@@ -109,10 +127,18 @@ def train(splits, mode, preset="s6", epochs=8, bs=512, lr=1e-3, a=0.7, T=1.0, de
             scaler.update()
             sched.step()
             tot += loss.item()
+            if log_every and (i + 1) % log_every == 0:
+                log(f"[{mode}]   epoch {ep + 1} step {i + 1}/{steps_per}  loss {tot / (i + 1):.3f}  ({time.time() - t0:.0f}s)")
         v = evaluate(model, va)
         log(f"[{mode}] epoch {ep + 1}/{epochs}  train loss {tot / steps_per:.3f}  val top-1 {v['top1']:.2f}%  val log-loss {v['logloss']:.4f}  ({time.time() - t0:.0f}s)")
         if best is None or v["logloss"] < best["logloss"]:
             best, best_state = dict(v, epoch=ep + 1), copy.deepcopy(model.state_dict())
+        if ckpt:
+            torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
+                        "scaler": scaler.state_dict(), "best": best, "best_state": best_state, "epoch": ep + 1}, ckpt)
     model.load_state_dict(best_state)
+    if save_model:
+        torch.save({"model": best_state, "preset": preset, "kw": kw}, save_model)
+        log(f"saved best model to {save_model}")
     return {"mode": mode, "preset": preset, "best_val": best, "test": evaluate(model, te), "seconds": round(time.time() - t0),
             "params_m": round(n_params(model) / 1e6, 2)}, model

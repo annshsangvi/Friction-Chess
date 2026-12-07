@@ -66,6 +66,8 @@ def save(splits, path):
 
 
 def load(path):
+    if Path(path).is_dir():
+        return load_dir(path)
     z = np.load(path)
     out = {}
     for key in z.files:
@@ -74,14 +76,92 @@ def load(path):
     return out
 
 
+# ------------------------------------------------------------------ scale build: straight to disk, no big lists
+FIELDS = {"boards": ((8, 64), np.uint8), "glob": ((20,), np.float32), "legal": ((256,), np.int16),
+          "target_pos": ((), np.int16), "ply": ((), np.int16), "p": ((256,), np.float16), "wdl": ((3,), np.float16)}
+
+
+def split_of(i, n, mode="frac"):
+    """Split name of game number i of n. 'frac' = the pilot's 80/5/15 by time. 'pilot8k' = the SAME validation and test
+    games as the 8,000-game pilot (games 6400-6800 and 6800-8000, so results are comparable), everything else train."""
+    if mode == "pilot8k":
+        return "val" if 6400 <= i < 6800 else "test" if 6800 <= i < 8000 else "train"
+    for name, a, b in SPLITS:
+        if int(a * n) <= i < int(b * n):
+            return name
+    return "train"
+
+
+def _work(args):
+    g, ply_min = args
+    a = game_arrays(g, ply_min)
+    if a is None:
+        return None
+    a["legal"] = orient_legal(a["legal"], a["mover_white"])
+    return a
+
+
+def build_to_dir(games, labels, out_dir, ply_min=OPENING_PLIES, mode="frac", workers=4, log=print):
+    """Write out_dir/{train,val,test}/{field}.npy, filling pre-sized memory-mapped files game by game (peak RAM is the
+    labels plus a few games, not several copies of the data). Games without labels are skipped."""
+    import multiprocessing as mp
+    out_dir = Path(out_dir)
+    n = len(games)
+    keep = [(i, g) for i, g in enumerate(games) if g["id"] in labels and len(g["m"].split()) > ply_min]
+    counts = {s: 0 for s, _, _ in SPLITS}
+    for i, g in keep:
+        counts[split_of(i, n, mode)] += len(g["m"].split()) - ply_min
+    mm = {}
+    for s, c in counts.items():
+        (out_dir / s).mkdir(parents=True, exist_ok=True)
+        for k, (shape, dt) in FIELDS.items():
+            mm[s, k] = np.lib.format.open_memmap(out_dir / s / f"{k}.npy", mode="w+", dtype=dt, shape=(c,) + shape)
+    log(f"positions: {counts}")
+    fill = {s: 0 for s in counts}
+    jobs = ((g, ply_min) for _, g in keep)
+    pool = mp.Pool(workers) if workers > 1 else None
+    it = pool.imap(_work, jobs, chunksize=16) if pool else map(_work, jobs)
+    for done, ((i, g), a) in enumerate(zip(keep, it), 1):
+        s = split_of(i, n, mode)
+        m, lo = len(a["ply"]), fill[s]
+        p, w = labels[g["id"]]
+        assert len(p) == m, f"label rows {len(p)} != positions {m} in game {g['id']}"
+        for k in ("boards", "glob", "legal", "target_pos", "ply"):
+            mm[s, k][lo: lo + m] = a[k]
+        mm[s, "p"][lo: lo + m], mm[s, "wdl"][lo: lo + m] = p, w
+        fill[s] += m
+        if done % 5000 == 0:
+            log(f"  built {done}/{len(keep)} games")
+    if pool:
+        pool.close()
+    assert fill == counts, (fill, counts)
+    for v in mm.values():
+        v.flush()
+    (out_dir / "counts.json").write_text(json.dumps(counts))
+    log(f"wrote {out_dir}: {counts}")
+    return counts
+
+
+def load_dir(out_dir):
+    """Memory-mapped splits (nothing is read until used)."""
+    out_dir = Path(out_dir)
+    return {s: {k: np.load(out_dir / s / f"{k}.npy", mmap_mode="r") for k in FIELDS} for s in ("train", "val", "test")}
+
+
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--games", type=Path, required=True)
     ap.add_argument("--labels", type=Path, required=True)
     ap.add_argument("--out", type=Path, default=Path("pilot_data.npz"))
+    ap.add_argument("--to-dir", action="store_true", help="scale build: --out is a folder of memory-mapped arrays")
+    ap.add_argument("--split", default="frac", choices=["frac", "pilot8k"])
+    ap.add_argument("--workers", type=int, default=4)
     a = ap.parse_args(argv)
     games = [json.loads(l) for l in open(a.games) if l.strip()]
+    if a.to_dir:
+        build_to_dir(games, load_labels(a.labels), a.out, mode=a.split, workers=a.workers)
+        return
     s = build(games, load_labels(a.labels))
     for k, d in s.items():
         print(k, len(d.get("ply", [])), "positions")

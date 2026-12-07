@@ -233,3 +233,43 @@ def test_load_labels_shares_one_array_per_shard(tmp_path):
     out = dataset.load_labels(lab)
     assert out["a"][0].base is out["b"][0].base and out["a"][0].base is not None   # no per-game copies of the shard
     assert out["a"][0].shape == (2, 256) and out["b"][1].shape == (4, 3)
+
+
+def _labelled(n=24):
+    games = [mk_game(f"g{i}") for i in range(n)]
+    labels = {}
+    rng = np.random.default_rng(0)
+    for g in games:
+        a = encode.game_arrays(g, 8)
+        p = rng.random((len(a["ply"]), 256)).astype(np.float16) * (a["legal"] >= 0)
+        labels[g["id"]] = (p, rng.random((len(a["ply"]), 3)).astype(np.float16))
+    return games, labels
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_build_to_dir_equals_in_memory_build(tmp_path, workers):
+    games, labels = _labelled()
+    ref = dataset.build(games, labels)
+    dataset.build_to_dir(games, labels, tmp_path / "d", workers=workers, log=lambda *_: None)
+    got = dataset.load(tmp_path / "d")
+    for s in ("train", "val", "test"):
+        for k in ("boards", "glob", "legal", "target_pos", "ply", "p", "wdl"):
+            assert np.array_equal(np.asarray(got[s][k]), ref[s][k]), (s, k)
+
+
+def test_pilot8k_split_and_memmap_training_and_resume(tmp_path):
+    assert [dataset.split_of(i, 20000, "pilot8k") for i in (0, 6399, 6400, 6799, 6800, 7999, 8000, 19999)] == \
+        ["train", "train", "val", "val", "test", "test", "train", "train"]
+    games, labels = _labelled()
+    dataset.build_to_dir(games, labels, tmp_path / "d", workers=1, log=lambda *_: None)
+    sp = dataset.load(tmp_path / "d")
+    d = strain.to_device(sp["val"], "cpu")
+    assert d["boards"].dtype == torch.uint8 and d["p"].dtype == torch.float16 and len(d["ply"]) == len(sp["val"]["ply"])
+    ck = tmp_path / "c.pt"
+    quiet = dict(preset="toy", bs=64, device="cpu", log=lambda *_: None, ckpt=str(ck), log_every=0)
+    r1, _ = strain.train(sp, "soft", epochs=2, **quiet)
+    assert ck.exists()
+    msgs = []
+    quiet["log"] = msgs.append
+    r2, _ = strain.train(sp, "soft", epochs=3, save_model=str(tmp_path / "m.pt"), **quiet)   # resumes after epoch 2
+    assert any("resumed" in m for m in msgs) and (tmp_path / "m.pt").exists()
