@@ -61,7 +61,7 @@ def positions(games, n):
     return pool[::step][:n]
 
 
-def load(repo, device, dtype, threads, experts):
+def load(repo, device, dtype, threads, experts, backend=None):
     import torch
     from transformers import AutoModel
     kw = {"device": device}
@@ -69,23 +69,70 @@ def load(repo, device, dtype, threads, experts):
         kw["int8"] = dtype != "bf16"   # CPU default and the Mac path: int8; --dtype bf16 keeps BF16
         if threads: kw["threads"] = threads
     if experts: kw["active_experts"] = experts
-    if device == "cuda" and dtype in ("fp16", "bf16"):
-        kw["dtype"] = torch.float16 if dtype == "fp16" else torch.bfloat16   # Allie wants dtype= here, not .to()
+    if backend: kw["backend"] = backend   # "torch" = plain PyTorch, "fast" = Allie's own kernels
+    if device == "cuda" and dtype == "bf16":
+        import torch
+        kw["dtype"] = torch.bfloat16
     t = time.perf_counter()
     try:
         from allie.lichess.api import Allie
         cls = Allie.from_pretrained
     except ImportError:
         cls = lambda r, **k: AutoModel.from_pretrained(r, trust_remote_code=True, **k)
-    try:
-        m = cls(repo, **kw)
-    except (TypeError, ValueError) as e:   # maybe dtype wants a string
-        if "dtype" not in kw: raise
-        print("dtype as torch dtype failed:", e, "; retrying with a string")
-        kw["dtype"] = dtype_name = {"fp16": "float16", "bf16": "bfloat16"}[dtype]
-        m = cls(repo, **kw)
+    m = cls(repo, **kw)   # Allie's loader accepts only bf16/fp32 and blocks .to(): FP16 is cast by hand below
     print(f"loaded {repo} in {time.perf_counter() - t:.0f}s, kwargs={kw}")
+    if device == "cuda" and dtype == "fp16":
+        cast_fp16(m)
     return m
+
+
+MODE = {"autocast": False}
+
+
+def find_modules(obj, depth=4, seen=None):
+    """Top-most torch Modules reachable from obj through attributes (Allie hides its net a few levels down)."""
+    import torch
+    seen = seen if seen is not None else set()
+    found = []
+    if id(obj) in seen or depth < 0: return found
+    seen.add(id(obj))
+    if isinstance(obj, torch.nn.Module): return [obj]
+    for v in (vars(obj).values() if hasattr(obj, "__dict__") else []):
+        if isinstance(v, (str, int, float, bool, type(None))): continue
+        found += find_modules(v, depth - 1, seen)
+    return found
+
+
+def cast_all(m, dtype):
+    import torch
+    mods = find_modules(m)
+    for mod in mods:
+        torch.nn.Module.to(mod, dtype)   # base-class .to(): bypasses Allie's NotImplementedError override
+    return len(mods)
+
+
+def cast_fp16(m):
+    """Load was BF16; cast the weights to FP16 by hand. If one prediction then fails (custom BF16-only
+    kernels or cache dtype), undo and fall back to running BF16 weights under fp16 autocast."""
+    import torch
+    print(f"cast {cast_all(m, torch.float16)} module(s) to fp16")
+    try:
+        pred(m, builtin_pos())
+        print("fp16 weights: forward works")
+    except Exception as e:
+        print(f"fp16 weights FAILED ({type(e).__name__}: {str(e)[:200]}); back to bf16 + fp16 autocast")
+        cast_all(m, torch.bfloat16)
+        MODE["autocast"] = True
+        try:
+            pred(m, builtin_pos()); print("fp16 autocast: forward works")
+        except Exception as e2:
+            raise SystemExit(f"FP16 not possible with this Allie build ({type(e2).__name__}: {str(e2)[:300]}). "
+                             "Run the bf16 and --backend torch cells instead and judge Gate A from those.")
+
+
+def builtin_pos():
+    g = builtin_games()[0]
+    return (g["m"].split()[:20], 2500, 2500, None)
 
 
 def describe(m):
@@ -93,8 +140,8 @@ def describe(m):
     print("type:", type(m).__module__, type(m).__name__)
     print("public methods:", sorted(a for a in dir(m) if not a.startswith("_") and callable(getattr(m, a, None)))[:60])
     dts = {}
-    for v in list(vars(m).values()) + [m]:
-        if isinstance(v, torch.nn.Module):
+    for v in find_modules(m):
+        if True:
             for p in v.parameters():
                 dts[str(p.dtype)] = dts.get(str(p.dtype), 0) + p.numel()
     print("parameter dtypes (count):", dts)
@@ -110,6 +157,10 @@ def sync():
 
 def pred(m, p):
     mv, w, b, tc = p
+    if MODE["autocast"]:
+        import torch
+        with torch.autocast("cuda", dtype=torch.float16):
+            return dict(m.predict(mv, white_elo=w, black_elo=b, time_control=tc, clocks=[None] * len(mv)))
     return dict(m.predict(mv, white_elo=w, black_elo=b, time_control=tc, clocks=[None] * len(mv)))
 
 
@@ -165,6 +216,7 @@ def main(argv=None):
     p.add_argument("--device", default="cpu", choices=["cpu", "cuda"])
     p.add_argument("--dtype", default="default", choices=["default", "fp16", "bf16"])
     p.add_argument("--threads", type=int)
+    p.add_argument("--backend", choices=["torch", "fast"], help="plain PyTorch or Allie's own kernels")
     p.add_argument("--active-experts", type=int, help="8 = half the experts: faster, slightly less accurate")
     p.add_argument("--testset")
     p.add_argument("--n", type=int, default=40)
@@ -174,10 +226,10 @@ def main(argv=None):
 
     games = load_games(a.testset); pos = positions(games, a.n)
     print(f"{len(pos)} positions from {len(games)} games")
-    m = load(a.repo, a.device, a.dtype, a.threads, a.active_experts)
+    m = load(a.repo, a.device, a.dtype, a.threads, a.active_experts, a.backend)
     describe(m)
     res = run_speed(m, pos, games[0])
-    res.update(model=a.repo, device=a.device, dtype=a.dtype, active_experts=a.active_experts,
+    res.update(model=a.repo, device=a.device, dtype=a.dtype, backend=a.backend, fp16_autocast=MODE["autocast"], active_experts=a.active_experts,
                threads=a.threads, platform=platform.platform(), machine=platform.machine())
     try:
         import torch
@@ -192,7 +244,8 @@ def main(argv=None):
         try:
             import gc, torch; gc.collect(); torch.cuda.empty_cache()
         except Exception: pass
-        ref_m = load(a.repo, a.device, a.compare_to, a.threads, a.active_experts)
+        MODE["autocast"] = False
+        ref_m = load(a.repo, a.device, a.compare_to, a.threads, a.active_experts, a.backend)
         ref = [pred(ref_m, q) for q in pos]
         agree = statistics.mean(max(x, key=x.get) == max(y, key=y.get) for x, y in zip(mine, ref))
         tv = statistics.mean(0.5 * sum(abs(x.get(k, 0) - y.get(k, 0)) for k in set(x) | set(y)) for x, y in zip(mine, ref))

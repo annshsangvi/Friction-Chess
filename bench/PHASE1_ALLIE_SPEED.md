@@ -7,7 +7,7 @@ Earlier Colab T4 result for comparison: 111 ms/position (BF16, one at a time).
 1. Go to kaggle.com, sign up or log in. Open Settings > Phone verification and verify your phone (needed for Internet and GPU in notebooks).
 2. New Notebook > File > Import Notebook > upload `bench/kaggle_allie_speed.ipynb` (or paste its GitHub URL).
 3. Right panel: Session options > Accelerator **GPU T4 x2** (or P100), Internet **On**.
-4. Run All. Download is about 11 GB; allow 20-40 min. Outputs are saved in `/kaggle/working/` (`kaggle_fp16.json`, `kaggle_fp16_e8.json`, `kaggle_bf16.json`) and printed in each cell.
+4. Run All. Download is about 11 GB; allow 20-40 min. Outputs are saved in `/kaggle/working/` (`kaggle_bf16.json`, `kaggle_bf16_torch.json`, `kaggle_fp16.json`, `kaggle_bf16_e8.json`) and printed in each cell.
 5. Send me the JSON printed by each cell (or the three files). If a cell fails, send its last 30 lines.
 
 ## Mac (M1 Pro, CPU int8)
