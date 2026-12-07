@@ -91,13 +91,18 @@ def main(argv=None):
     p.add_argument("--out", type=Path, default=Path("games.jsonl"))
     a = p.parse_args(argv)
     games = []
-    for month in (a.month, "2026-09"):            # fall back to September if October's file is not there
-        try:
-            print("reading", URL.format(month=month), flush=True)
-            games = collect(stream_lines(month), a.n, a.min_elo)
+    for month in (a.month, "2026-09"):            # September only if October's file is not there at all
+        for attempt in range(1, 4):               # a dropped connection restarts the same month (same games, same order)
+            try:
+                print("reading", URL.format(month=month), f"(attempt {attempt})", flush=True)
+                games = collect(stream_lines(month), a.n, a.min_elo)
+                break
+            except Exception as e:
+                print(f"could not read {month}: {type(e).__name__}: {e}", flush=True)
+                if "404" in str(e):
+                    break
+        if games:
             break
-        except Exception as e:
-            print(f"could not read {month}: {type(e).__name__}: {e}", flush=True)
     if not games:
         sys.exit("no games kept: check the month's file exists at database.lichess.org")
     with open(a.out, "w") as f:
