@@ -69,20 +69,22 @@ def load(repo, device, dtype, threads, experts):
         kw["int8"] = dtype != "bf16"   # CPU default and the Mac path: int8; --dtype bf16 keeps BF16
         if threads: kw["threads"] = threads
     if experts: kw["active_experts"] = experts
+    if device == "cuda" and dtype in ("fp16", "bf16"):
+        kw["dtype"] = torch.float16 if dtype == "fp16" else torch.bfloat16   # Allie wants dtype= here, not .to()
     t = time.perf_counter()
     try:
         from allie.lichess.api import Allie
-        m = Allie.from_pretrained(repo, **kw)
+        cls = Allie.from_pretrained
     except ImportError:
-        m = AutoModel.from_pretrained(repo, trust_remote_code=True, **kw)
+        cls = lambda r, **k: AutoModel.from_pretrained(r, trust_remote_code=True, **k)
+    try:
+        m = cls(repo, **kw)
+    except (TypeError, ValueError) as e:   # maybe dtype wants a string
+        if "dtype" not in kw: raise
+        print("dtype as torch dtype failed:", e, "; retrying with a string")
+        kw["dtype"] = dtype_name = {"fp16": "float16", "bf16": "bfloat16"}[dtype]
+        m = cls(repo, **kw)
     print(f"loaded {repo} in {time.perf_counter() - t:.0f}s, kwargs={kw}")
-    if device == "cuda" and dtype in ("fp16", "bf16"):
-        want = torch.float16 if dtype == "fp16" else torch.bfloat16
-        mods = [v for v in vars(m).values() if isinstance(v, torch.nn.Module)] or \
-               ([m] if isinstance(m, torch.nn.Module) else [])
-        for mod in mods:
-            mod.to(want)
-        print(f"cast {len(mods)} torch module(s) to {dtype}")
     return m
 
 
