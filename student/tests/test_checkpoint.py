@@ -95,3 +95,15 @@ def test_resume_drill_passes_on_cpu():
     r = subprocess.run([sys.executable, "-m", "student.resume_drill", "--device", "cpu"], cwd=ROOT,
                        capture_output=True, text=True, timeout=900)
     assert "RESUME DRILL: PASS" in r.stdout, r.stdout + r.stderr
+
+
+def test_rng_state_restores_after_device_or_dtype_change():
+    """A checkpoint loaded with map_location='cuda' hands back the RNG ByteTensor on the GPU; set_rng_state must
+    still work (the Kaggle drill failed here). Simulated by changing the tensor's dtype and wrapping it."""
+    import torch
+    from student.checkpoint import rng_state, set_rng_state
+    s = rng_state()
+    want = torch.rand(5)
+    s["torch"] = s["torch"].to(torch.int64)            # not a ByteTensor any more
+    set_rng_state(s)
+    assert torch.equal(torch.rand(5), want)

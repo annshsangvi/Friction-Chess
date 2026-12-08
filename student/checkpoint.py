@@ -159,6 +159,13 @@ def set_rng_state(s):
     import random
     import numpy as np
     import torch
-    random.setstate(s["py"]); np.random.set_state(s["np"]); torch.set_rng_state(s["torch"])
+    # A checkpoint loaded with map_location="cuda" moves these ByteTensors to the GPU, but torch wants them as CPU
+    # ByteTensors: bring them back first (the Kaggle drill failed here with "RNG state must be a torch.ByteTensor").
+    cpu_bytes = lambda t: torch.as_tensor(t).detach().to("cpu", torch.uint8)
+    random.setstate(s["py"]); np.random.set_state(s["np"]); torch.set_rng_state(cpu_bytes(s["torch"]))
     if "cuda" in s and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(s["cuda"])
+        st = [cpu_bytes(t) for t in s["cuda"]]
+        if len(st) == torch.cuda.device_count():
+            torch.cuda.set_rng_state_all(st)
+        else:                                          # saved on a machine with another GPU count
+            torch.cuda.set_rng_state(st[0])
