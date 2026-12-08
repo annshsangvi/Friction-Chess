@@ -35,7 +35,7 @@ def build(games, labels=None, ply_min=OPENING_PLIES):
     n = len(games)
     out = {}
     for name, a, b in SPLITS:
-        parts = {k: [] for k in ("boards", "glob", "legal", "target_pos", "ply", "p", "wdl", "gid")}
+        parts = {k: [] for k in ("boards", "glob", "glob_x", "tt", "legal", "target_pos", "ply", "p", "wdl", "gid")}
         for g in games[int(a * n): int(b * n)]:
             if labels is not None and g["id"] not in labels:
                 continue
@@ -45,6 +45,8 @@ def build(games, labels=None, ply_min=OPENING_PLIES):
             m = len(arr["ply"])
             parts["boards"].append(arr["boards"])
             parts["glob"].append(arr["glob"])
+            parts["glob_x"].append(arr["glob_x"])
+            parts["tt"].append(arr["tt"])
             parts["legal"].append(orient_legal(arr["legal"], arr["mover_white"]))
             parts["target_pos"].append(arr["target_pos"])
             parts["ply"].append(arr["ply"])
@@ -77,7 +79,8 @@ def load(path):
 
 
 # ------------------------------------------------------------------ scale build: straight to disk, no big lists
-FIELDS = {"boards": ((8, 64), np.uint8), "glob": ((20,), np.float32), "legal": ((256,), np.int16),
+FIELDS = {"boards": ((8, 64), np.uint8), "glob": ((20,), np.float32), "glob_x": ((2,), np.float32), "tt": ((), np.int16),
+          "legal": ((256,), np.int16),
           "target_pos": ((), np.int16), "ply": ((), np.int16), "p": ((256,), np.float16), "wdl": ((3,), np.float16)}
 
 
@@ -126,7 +129,7 @@ def build_to_dir(games, labels, out_dir, ply_min=OPENING_PLIES, mode="frac", wor
         m, lo = len(a["ply"]), fill[s]
         p, w = labels[g["id"]]
         assert len(p) == m, f"label rows {len(p)} != positions {m} in game {g['id']}"
-        for k in ("boards", "glob", "legal", "target_pos", "ply"):
+        for k in ("boards", "glob", "glob_x", "tt", "legal", "target_pos", "ply"):
             mm[s, k][lo: lo + m] = a[k]
         mm[s, "p"][lo: lo + m], mm[s, "wdl"][lo: lo + m] = p, w
         fill[s] += m
@@ -145,7 +148,8 @@ def build_to_dir(games, labels, out_dir, ply_min=OPENING_PLIES, mode="frac", wor
 def load_dir(out_dir):
     """Memory-mapped splits (nothing is read until used)."""
     out_dir = Path(out_dir)
-    return {s: {k: np.load(out_dir / s / f"{k}.npy", mmap_mode="r") for k in FIELDS} for s in ("train", "val", "test")}
+    return {s: {k: np.load(out_dir / s / f"{k}.npy", mmap_mode="r") for k in FIELDS if (out_dir / s / f"{k}.npy").exists()}
+            for s in ("train", "val", "test")}       # folders built before glob_x / tt existed load without them
 
 
 def main(argv=None):

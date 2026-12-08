@@ -10,9 +10,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .encode import FROM, GLOB, HIST, N_MOVES, PROMO, TO
+from .encode import FROM, GLOB, GLOBX, HIST, N_MOVES, PROMO, TO, TT_BINS
 
 PRESETS = {"toy": dict(d=64, layers=2, heads=4), "s6": dict(d=256, layers=8, heads=8), "m23": dict(d=512, layers=8, heads=8)}
+# Recipe v2 (see the architecture report): same sizes, new parts. "nogab" = v2 without the attention bias (Run B).
+PRESETS_V2 = {"toyv2": dict(d=64, layers=2, heads=4, gab_dim=16),
+              "s6v2": dict(d=256, layers=8, heads=8, gab_dim=64),
+              "s6v2_nogab": dict(d=256, layers=8, heads=8, gab_dim=0),
+              "m23v2": dict(d=512, layers=8, heads=16, gab_dim=128)}
 
 
 class Block(nn.Module):
@@ -62,7 +67,139 @@ class Student(nn.Module):
         return policy, self.wdl(h[:, 64])
 
 
+# ----------------------------------------------------------------------------------------------- recipe v2
+# Our own code. Ideas, all re-implemented from published descriptions (no code copied):
+#   board-dependent attention bias: the Chessformer / Maia-3 paper's "Geometric Attention Bias" (arXiv 2605.19091);
+#   Fourier clock features, previous think time, think-time head, QK-norm, SwiGLU, zero-init outputs: Allie (MIT).
+
+def fourier(v, n=6):
+    """[..., k] values (already log-scaled, roughly 0..1.5) -> [..., k * (2n + 1)] sin/cos features plus the value."""
+    w = torch.pi * 2.0 ** torch.arange(n, device=v.device, dtype=v.dtype)
+    x = v[..., None] * w
+    return torch.cat([x.sin(), x.cos(), v[..., None]], -1).flatten(-2)
+
+
+class BoardBias(nn.Module):
+    """Per layer: read the whole board (mean of the square tokens), write one 64x64 bias per head for the attention
+    scores, so how strongly two squares attend to each other depends on the position, not only on their distance.
+    The last step (code -> 64x64) uses one matrix shared by all layers (passed in)."""
+
+    def __init__(self, d, heads, g):
+        super().__init__()
+        self.heads, self.g = heads, g
+        self.a = nn.Linear(d, g)
+        self.n1 = nn.LayerNorm(g)
+        self.b = nn.Linear(g, heads * g)
+        self.n2 = nn.LayerNorm(heads * g)
+
+    def forward(self, sq, shared):                     # sq [B,64,d] (normed), shared [64*64, g]
+        z = self.n1(F.gelu(self.a(sq.mean(1))))
+        z = self.n2(F.gelu(self.b(z))).view(-1, self.heads, self.g)
+        return (z @ shared.t().to(z.dtype)).view(-1, self.heads, 64, 64)
+
+
+class BlockV2(nn.Module):
+    """Pre-RMSNorm block: attention without biases, QK-norm, optional board bias; SwiGLU MLP with the parameter count of
+    a 4x GELU MLP; output projections start at zero so every block starts as the identity."""
+
+    def __init__(self, d, heads, gab_dim):
+        super().__init__()
+        self.heads = heads
+        self.n1, self.n2 = nn.RMSNorm(d), nn.RMSNorm(d)
+        self.qkv, self.proj = nn.Linear(d, 3 * d, bias=False), nn.Linear(d, d, bias=False)
+        h = round(8 * d / 3 / 16) * 16
+        self.up, self.down = nn.Linear(d, 2 * h, bias=False), nn.Linear(h, d, bias=False)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.down.weight)
+        self.bias = BoardBias(d, heads, gab_dim) if gab_dim else None
+
+    def forward(self, x, shared=None):
+        b, t, d = x.shape
+        y = self.n1(x)
+        q, k, v = self.qkv(y).view(b, t, 3, self.heads, d // self.heads).permute(2, 0, 3, 1, 4)
+        q = F.rms_norm(q, (q.shape[-1],)).to(v.dtype)      # under autocast rms_norm runs in fp32: cast back
+        k = F.rms_norm(k, (k.shape[-1],)).to(v.dtype)
+        mask = None
+        if self.bias is not None:                       # 64x64 bias on the squares, zero to/from the global token
+            mask = F.pad(self.bias(y[:, :64], shared), (0, t - 64, 0, t - 64)).to(v.dtype)
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        x = x + self.proj(a.transpose(1, 2).reshape(b, t, d))
+        g, u = self.up(self.n2(x)).chunk(2, -1)
+        return x + self.down(F.silu(g) * u)
+
+
+class StudentV2(nn.Module):
+    """Recipe v2. Inputs as v1 plus glob_x (previous think time). Differences from v1:
+    - empty history slots (before the game started) repeat the oldest real board instead of zeros;
+    - clocks (own, opponent, previous think) enter as Fourier features of log seconds; 10% of training positions
+      see no clock at all (clock_drop), so the model still works without clocks;
+    - ratings also go into every square token (small MLP), not only the global token;
+    - optional board-dependent attention bias (gab_dim > 0), learned position vectors kept (cheap, harmless);
+    - RMSNorm + QK-norm + SwiGLU blocks, no dropout;
+    - a third head: think-time class (63 bins) from the global token."""
+    v2 = True
+
+    def __init__(self, d=256, layers=8, heads=8, gab_dim=64, clock_drop=0.1):
+        super().__init__()
+        self.clock_drop = clock_drop
+        self.sq_in = nn.Linear(HIST * 12, d)
+        self.sq_pos = nn.Parameter(torch.randn(64, d) * 0.02)
+        self.rating_sq = nn.Sequential(nn.Linear(2, 64), nn.GELU(), nn.Linear(64, d))
+        n_clock = 3 * 13 + 3                            # 3 Fourier-coded clocks + 3 known flags
+        self.glob_in = nn.Sequential(nn.Linear(GLOB + n_clock, d), nn.GELU(), nn.Linear(d, d))
+        self.shared = nn.Parameter(torch.randn(64 * 64, gab_dim) * 0.02) if gab_dim else None
+        self.blocks = nn.ModuleList(BlockV2(d, heads, gab_dim) for _ in range(layers))
+        self.norm = nn.RMSNorm(d)
+        self.q, self.k = nn.Linear(d, d, bias=False), nn.Linear(d, d, bias=False)
+        self.promo = nn.Parameter(torch.zeros(5))
+        self.wdl = nn.Linear(d, 3)
+        self.tt = nn.Linear(d, TT_BINS)
+        self.d = d
+        self.register_buffer("from_idx", torch.as_tensor(FROM), persistent=False)
+        self.register_buffer("to_idx", torch.as_tensor(TO), persistent=False)
+        self.register_buffer("promo_idx", torch.as_tensor(PROMO), persistent=False)
+
+    @staticmethod
+    def fill_history(boards):
+        """[B,8,64]: slots that are all empty (before the first position) get the oldest real board."""
+        empty = (boards == 0).all(-1)                                   # [B,8]
+        oldest = (~empty).long().cumsum(1).argmax(1)                    # index of the last non-empty slot
+        old = boards[torch.arange(len(boards), device=boards.device), oldest]
+        return torch.where(empty[..., None], old[:, None], boards)
+
+    def clock_features(self, glob, glob_x):
+        known = glob[:, 4:5]
+        prev_known = glob_x[:, 1:2]
+        if self.training and self.clock_drop:
+            keep = (torch.rand(len(glob), 1, device=glob.device) >= self.clock_drop).to(glob.dtype)
+            known, prev_known = known * keep, prev_known * keep
+            glob = torch.cat([glob[:, :4], glob[:, 4:7] * keep, glob[:, 7:]], 1)
+        own, opp, prev = glob[:, 5:6], glob[:, 6:7], glob_x[:, 0:1]
+        f = torch.cat([fourier(own) * known, fourier(opp) * known, fourier(prev) * prev_known,
+                       known, known, prev_known], 1)
+        return glob, f
+
+    def forward(self, boards, glob, glob_x=None):
+        """boards [B,8,64] uint8, glob [B,20], glob_x [B,2] -> (policy [B,1970], wdl [B,3], think-time [B,63])."""
+        if glob_x is None:
+            glob_x = glob.new_zeros(len(glob), GLOBX)
+        boards = self.fill_history(boards)
+        glob, clk = self.clock_features(glob, glob_x)
+        x = F.one_hot(boards.long(), 13)[..., 1:].to(glob.dtype)
+        x = x.permute(0, 2, 1, 3).reshape(x.shape[0], 64, HIST * 12)
+        sq = self.sq_in(x) + self.sq_pos + self.rating_sq(glob[:, :2])[:, None]
+        h = torch.cat([sq, self.glob_in(torch.cat([glob, clk], 1))[:, None]], 1)
+        for blk in self.blocks:
+            h = blk(h, self.shared)
+        h = self.norm(h)
+        s = torch.einsum("bid,bjd->bij", self.q(h[:, :64]), self.k(h[:, :64])) / self.d ** 0.5
+        policy = s[:, self.from_idx, self.to_idx] + self.promo[self.promo_idx]
+        return policy, self.wdl(h[:, 64]), self.tt(h[:, 64])
+
+
 def make(preset="s6", **kw):
+    if preset in PRESETS_V2:
+        return StudentV2(**{**PRESETS_V2[preset], **kw})
     return Student(**{**PRESETS[preset], **kw})
 
 

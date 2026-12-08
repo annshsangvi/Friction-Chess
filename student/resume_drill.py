@@ -24,7 +24,7 @@ STEPS_PER_EPOCH, EPOCHS, BS, CKPT_EVERY, CRASH_AT = 150, 2, 64, 40, 170
 
 def fake_splits(seed=0):
     """Random but fixed positions in the training format (the drill tests saving, not learning)."""
-    from .encode import GLOB, HIST, MAXL, N_MOVES
+    from .encode import GLOB, GLOBX, HIST, MAXL, N_MOVES, TT_BINS
     rng = np.random.default_rng(seed)
 
     def split(n):
@@ -37,6 +37,8 @@ def fake_splits(seed=0):
         w = rng.random((n, 3)); w /= w.sum(1, keepdims=True)
         return {"boards": rng.integers(0, 13, (n, HIST, 64), dtype=np.uint8),
                 "glob": rng.standard_normal((n, GLOB)).astype(np.float32), "legal": legal,
+                "glob_x": rng.random((n, GLOBX)).astype(np.float32),
+                "tt": rng.integers(-1, TT_BINS, n).astype(np.int16),
                 "target_pos": (rng.integers(0, 1 << 30, n) % nl).astype(np.int16), "ply": np.arange(n, dtype=np.int16),
                 "p": p, "wdl": w.astype(np.float16)}
     return {"train": split(STEPS_PER_EPOCH * BS), "val": split(256), "test": split(256)}
@@ -51,9 +53,11 @@ def run_job(store_dir, out_json, hf_repo, preset, device, crash):
     store = Store(store_dir, repo=hf_repo, prefix="resume_drill")
     log = []
     msgs = []
+    from .model import PRESETS_V2
+    v2 = dict(opt="muon", schedule="linear", ema=True, ema_start=0.3) if preset in PRESETS_V2 else {}
     res, _ = train(fake_splits(), "soft", preset=preset, epochs=EPOCHS, bs=BS, lr=1e-3, device=device, store=store,
                    ckpt_steps=CKPT_EVERY, ckpt_minutes=1e9, crash_at_step=CRASH_AT if crash else None, step_log=log,
-                   log=msgs.append, log_every=0)
+                   log=msgs.append, log_every=0, **v2)
     Path(out_json).write_text(json.dumps({"losses": log, "messages": msgs, "stopped": res.get("stopped", False)}))
 
 

@@ -21,6 +21,8 @@ import numpy as np
 MAXL = 256          # padded length of a legal-move list (a position has at most 218 legal moves)
 HIST = 8
 GLOB = 20
+GLOBX = 2           # recipe v2 extras: mover's previous think time (log scale), known flag
+TT_BINS = 63        # think-time classes (same bins as Allie's think-time head)
 OPENING_PLIES = 8   # positions before this ply are not used (opening book)
 
 
@@ -95,6 +97,37 @@ def _lg(x, scale):
     return math.log1p(max(x, 0)) / scale
 
 
+def think_bin(seconds: float) -> int:
+    """Think-time class 0..62: whole seconds below 16 s (where bullet scrambles live), then log-spaced bins about 15%
+    wide up to 3 h and beyond. The same bins as Allie's think-time head (Allie is MIT; formula re-derived here)."""
+    s = max(float(seconds), 0.0)
+    if s < 16:
+        return int(s)
+    return int(min(62, 15 + round(7.06 * math.log(s / 16)) + 1))
+
+
+def think_features(base, inc, clocks, k):
+    """(glob_x [GLOBX], think-time target) for the position before ply k.
+    glob_x: the mover's think time on their previous move, log scale, and a known flag (from ply 4 on: on Lichess
+    a side's first move does not tick its clock). Target: the class of the think time spent on ply k (from ply 2 on),
+    -1 when unknown."""
+    gx = np.zeros(GLOBX, dtype=np.float32)
+    tt = -1
+    if base is None or clocks is None:
+        return gx, tt
+    c = lambda j: base if j < 0 else clocks[j]
+    inc = inc or 0
+    if k >= 4 and c(k - 4) is not None and c(k - 2) is not None:
+        prev = c(k - 4) - c(k - 2) + inc
+        if prev >= 0:
+            gx[0], gx[1] = _lg(prev, 8), 1.0
+    if k >= 2 and c(k - 2) is not None and k < len(clocks) and clocks[k] is not None:
+        spent = c(k - 2) - clocks[k] + inc
+        if spent >= 0:
+            tt = think_bin(spent)
+    return gx, tt
+
+
 def glob_features(w_elo, b_elo, base, inc, clocks, k, board, mover_white) -> np.ndarray:
     """clocks: seconds left after each ply (None unknown). Position k is the one before ply k."""
     g = np.zeros(GLOB, dtype=np.float32)
@@ -129,7 +162,8 @@ def game_arrays(game: dict, ply_min: int = OPENING_PLIES):
     clocks = game.get("clk") or [None] * n_moves
     board = chess.Board()
     raws = [raw_board(board)]
-    rows = {k: [] for k in ("boards", "glob", "legal", "nlegal", "target_pos", "target_abs", "ply", "mover_white")}
+    rows = {k: [] for k in ("boards", "glob", "glob_x", "tt", "legal", "nlegal", "target_pos", "target_abs", "ply",
+                            "mover_white")}
     for k, u in enumerate(ucis):
         if k >= ply_min:
             white = board.turn == chess.WHITE
@@ -145,6 +179,9 @@ def game_arrays(game: dict, ply_min: int = OPENING_PLIES):
             padded[: len(leg)] = leg
             rows["boards"].append(hist)
             rows["glob"].append(glob_features(game["w"], game["b"], base, inc, clocks, k, board, white))
+            gx, tt = think_features(base, inc, game.get("clk"), k)
+            rows["glob_x"].append(gx)
+            rows["tt"].append(tt)
             rows["legal"].append(padded)
             rows["nlegal"].append(len(leg))
             rows["target_pos"].append(pos)
