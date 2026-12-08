@@ -62,7 +62,10 @@ def parse_tc(tc):
     if tc is None or tc == "-":
         return None, None
     base, _, inc = str(tc).partition("+")
-    return int(base), int(inc or 0)
+    try:
+        return int(base), int(inc or 0)
+    except ValueError:      # correspondence ("1/259200", "1 day per move") or anything else unreadable
+        return None, None
 
 
 def raw_board(board: chess.Board) -> np.ndarray:

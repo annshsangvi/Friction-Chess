@@ -150,6 +150,8 @@ def load_positions(pgn_path, player, n, seed, real_moves):
                 w, b = int(h["WhiteElo"]), int(h["BlackElo"])
             except (KeyError, ValueError):
                 continue
+            if parse_tc(h.get("TimeControl"))[0] is None:   # correspondence / unknown: neither model's setting
+                continue
             nodes = list(g.mainline())
             if len(nodes) < 14:
                 continue
