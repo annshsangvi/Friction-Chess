@@ -42,6 +42,13 @@ def _norm(d):
     return {m: v / s for m, v in d.items()} if s > 0 else d
 
 
+def _temper(d, T):
+    """p ** (1/T), renormalised (T from calibrate_player; 1 = unchanged)."""
+    if not T or T == 1.0:
+        return d
+    return _norm({m: max(v, 1e-12) ** (1.0 / T) for m, v in d.items()})
+
+
 class Ctx:
     """Game facts the models need beyond the board: ratings, time control, real clocks up to the root."""
 
@@ -100,7 +107,7 @@ class StudentPolicy:
         from .encode import mirror_uci
         idx = [MOVE_IDX[m.uci() if white else mirror_uci(m.uci())] for m in legal]
         p = torch.softmax(pol[idx], 0).tolist()
-        out = dict(zip(legal, p))
+        out = _temper(dict(zip(legal, p)), getattr(self, "temp", 1.0))
         self.cache[key] = out
         return out
 
@@ -125,7 +132,7 @@ class AlliePolicy:
         c = self.ctx
         mv = list(key)
         d = dict(self.m.predict(mv, white_elo=c.w, black_elo=c.b, time_control=c.tc, clocks=c.clocks_for(len(mv))))
-        out = _norm({m: float(d.get(m.uci(), 0.0)) for m in board.legal_moves})
+        out = _temper(_norm({m: float(d.get(m.uci(), 0.0)) for m in board.legal_moves}), getattr(self, "temp", 1.0))
         self.cache[key] = out
         return out
 
@@ -184,8 +191,9 @@ def board_at(g, k):
     return b
 
 
-def ctx_of(g):
-    return Ctx(g["w"], g["b"], g["tc"], g["clocks"])
+def ctx_of(g, offset=0):
+    """offset: rating offset from calibrate_player, added to both players (e.g. Chess.com -> the model's scale)."""
+    return Ctx(g["w"] + offset, g["b"] + offset, g["tc"], g["clocks"])
 
 
 def spearman(a, b):
@@ -201,7 +209,7 @@ def compare_position(engine_cls, ev, settings, models, g, k):
     board = board_at(g, k)
     out = {}
     for name, mdl in models.items():
-        mdl.ctx = ctx_of(g)
+        mdl.ctx = ctx_of(g, getattr(mdl, "offset", 0))
         out[name] = engine_cls(ev, mdl, settings).choose(board.copy())
     da, ds = out["allie"], out["student"]
     ca = {c.uci: c for c in da.candidates if c.sound}
@@ -230,7 +238,7 @@ def top1_on_real(models, own):
         real = g["moves"][k]
         picks = {}
         for n, m in models.items():
-            m.ctx = ctx_of(g)
+            m.ctx = ctx_of(g, getattr(m, "offset", 0))
             d = m.predict(b)
             picks[n] = max(d, key=d.get)
             hit[n] += picks[n] == real
@@ -240,6 +248,33 @@ def top1_on_real(models, own):
     return {**{f"{m}_top1": round(100 * hit[m] / n, 2) for m in models},
             **{f"{m}_logloss": round(nll[m] / n, 4) for m in models},
             "agreement": round(100 * agree / n, 2), "n": len(own)}
+
+
+def bootstrap_ci(rows, stat, n=2000, seed=0):
+    """95% interval of stat(rows) over positions resampled with replacement."""
+    rng = np.random.default_rng(seed)
+    vals = []
+    for _ in range(n):
+        v = stat([rows[i] for i in rng.integers(0, len(rows), len(rows))])
+        if v is not None:
+            vals.append(v)
+    return [round(float(np.percentile(vals, 2.5)), 2), round(float(np.percentile(vals, 97.5)), 2)] if vals else None
+
+
+def _same(rs):
+    return 100 * sum(r["same_pick"] for r in rs) / len(rs)
+
+
+def _lost(rs):
+    x = [r["friction_lost"] for r in rs if r["friction_lost"] is not None]
+    return 100 * statistics.mean(x) if x else None
+
+
+def _kept(rs):
+    """% of Allie's expected friction that the student's picks keep (Allie judging)."""
+    g = [r["allie_pick_gain"] for r in rs]
+    x = [r["friction_lost"] or 0.0 for r in rs]
+    return 100 * (1 - sum(x) / sum(g)) if sum(g) > 0 else None
 
 
 def summarise(rows):
@@ -260,6 +295,10 @@ def summarise(rows):
         "gain_rank_corr_median": round(statistics.median(corr), 2) if corr else None,
         "allie_pick_is_stockfish_best_pct": round(100 * sum(r["allie_is_stockfish_best"] for r in rows) / len(rows), 1),
         "student_pick_is_stockfish_best_pct": round(100 * sum(r["student_is_stockfish_best"] for r in rows) / len(rows), 1),
+        "friction_kept_pct": round(_kept(rows), 1) if _kept(rows) is not None else None,
+        "ci95_same_pick_pct": bootstrap_ci(rows, _same),
+        "ci95_friction_lost_wp_pct": bootstrap_ci(rows, _lost),
+        "ci95_friction_kept_pct": bootstrap_ci(rows, _kept),
     }
 
 
@@ -277,6 +316,7 @@ def main(argv=None):
     ap.add_argument("--root-depth", type=int, default=16)
     ap.add_argument("--reply-depth", type=int, default=12)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--calib", type=Path, help="calibrate_player output: per-player rating offset and temperature")
     ap.add_argument("--out", type=Path, default=Path("results/engine_compare.json"))
     a = ap.parse_args(argv)
     if len(a.pgn) != len(a.player):
@@ -290,10 +330,16 @@ def main(argv=None):
     print(f"models loaded in {time.time() - t0:.0f}s", flush=True)
     settings = Settings(root_depth=a.root_depth, reply_depth=a.reply_depth)
     report = {"settings": vars(settings), "players": {}}
+    calib = json.loads(a.calib.read_text()) if a.calib else {}
     all_rows = []
     with Evaluator(a.engine, a.threads, 512) as ev:
         for pgn, player in zip(a.pgn, a.player):
             eng_pos, own, games = load_positions(pgn, player, a.positions, a.seed, a.real_moves)
+            for n, m in models.items():
+                c = calib.get(player, {}).get("models", {}).get(n, {})
+                m.offset, m.temp, m.cache = c.get("offset", 0), c.get("temperature", 1.0), {}
+                if a.calib:
+                    print(f"  {n}: rating offset {m.offset:+d}, temperature {m.temp}" + ("" if c else " (no calibration found)"))
             elos = [g["w"] if g["color"] == chess.WHITE else g["b"] for g in games]
             print(f"\n== {player}: {len(games)} games, median rating {int(statistics.median(elos))}, "
                   f"{len(eng_pos)} engine positions, {len(own)} own moves", flush=True)
@@ -305,7 +351,8 @@ def main(argv=None):
                       f"student {r['student_pick']:<7} lost {100 * (r['friction_lost'] or 0):.2f}  ({time.time() - t0:.0f}s)", flush=True)
             t1 = top1_on_real(models, own)
             s = summarise(rows)
-            report["players"][player] = {"median_rating": int(statistics.median(elos)), "engine": s, "real_moves": t1, "rows": rows}
+            report["players"][player] = {"median_rating": int(statistics.median(elos)), "engine": s, "real_moves": t1, "rows": rows,
+                                         "calibration": {n: [m.offset, m.temp] for n, m in models.items()}}
             print("  engine:", json.dumps(s), "\n  player's own moves:", json.dumps(t1), flush=True)
             all_rows += rows
     report["overall"] = summarise(all_rows)
@@ -316,9 +363,10 @@ def main(argv=None):
     print("\n== OVERALL ==\n" + json.dumps(report["overall"], indent=1))
     print("per player:")
     for p, v in report["players"].items():
-        print(f"  {p} (rating {v['median_rating']}): same pick {v['engine'].get('same_pick_pct')}%, friction lost "
-              f"{v['engine'].get('friction_lost_mean_wp_pct')} wp-pts, own-move top-1 Allie {v['real_moves']['allie_top1']} "
-              f"vs student {v['real_moves']['student_top1']}")
+        e = v["engine"]
+        print(f"  {p} (rating {v['median_rating']}): same pick {e.get('same_pick_pct')}% {e.get('ci95_same_pick_pct')}, friction lost "
+              f"{e.get('friction_lost_mean_wp_pct')} wp-pts {e.get('ci95_friction_lost_wp_pct')}, kept {e.get('friction_kept_pct')}% "
+              f"{e.get('ci95_friction_kept_pct')}, own-move top-1 Allie {v['real_moves']['allie_top1']} vs student {v['real_moves']['student_top1']}")
     print(f"saved {a.out} (player data: do not commit)")
 
 
