@@ -28,7 +28,9 @@ Same 43,000 Lichess 2026-10 games (2000+), same Allie 2.0 labels, same validatio
 Saving: a resume drill through Hugging Face must pass first; training saves every 20 minutes and at each epoch end
 (model, optimizers, schedule, scaler, weight average, step, shuffle position, random state) to the private repo
 `<you>/friction-ckpt` (folders `train_abA_s6v2`, `train_abB_s6v2_nogab`, `labels_scale43k`, `ab`), keeps the last 2,
-and the job stops itself after 7 hours. Nothing player-specific is involved; no model goes to GitHub.
+and the job stops itself after 7 hours. The deadline is set once per session (retries share it), each attempt is
+killed by `timeout` 15 minutes after it, the Python processes exit hard (no lingering upload thread can keep the session
+alive), and the last cell prints NOTEBOOK FINISHED. Worst case about 7.5 h of Kaggle's 12 h session limit. Nothing player-specific is involved; no model goes to GitHub.
 
 ## Local check (no GPU)
     python -m pytest -q student/tests            # includes an end-to-end run of run_ab on fake labels

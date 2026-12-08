@@ -125,3 +125,9 @@ def test_run_ab_end_to_end(tmp_path, monkeypatch):
                         "--inputs", str(inp)]) == 0
     text = (work / "RESULTS_AB.txt").read_text()
     assert "re-scored from" in text and "log-loss" in text.split("Run A vs scale test")[1].split("\n")[0]
+    import subprocess
+    r = subprocess.run([sys.executable, "-m", "student.run_ab", "--work", str(work), "--device", "cpu", "--split", "frac",
+                        "--workers", "1", "--deadline", "9999999999"], cwd=ROOT, timeout=300, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-2000:]              # the command-line run ends by itself (hard exit)
+    text = (work / "RESULTS_AB.txt").read_text()
+    assert "Run A vs scale test" in text and "log-loss" in text.split("Run A vs scale test")[1].split("\n")[0]

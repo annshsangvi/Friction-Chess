@@ -36,7 +36,9 @@ class Job:
         self.a = a
         self.work = Path(a.work)
         self.work.mkdir(parents=True, exist_ok=True)
-        self.guard = TimeGuard(a.max_hours)
+        # One deadline for the whole notebook: a retry after a crash continues the same 7 hours, it does not get new ones.
+        start = (a.deadline - a.max_hours * 3600) if a.deadline else None
+        self.guard = TimeGuard(a.max_hours, start=start)
         self.meta = Store(self.work / "ab_meta", repo=a.hf_repo, prefix="ab", log=log)
         self.games = self.work / "games.jsonl"
         self.labels = self.work / "labels"
@@ -244,6 +246,7 @@ def main(argv=None):
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--max-hours", type=float, default=7.0)
+    ap.add_argument("--deadline", type=float, help="unix time when the whole job must stop (set once by the notebook)")
     ap.add_argument("--ckpt-minutes", type=float, default=20.0)
     ap.add_argument("--split", default="pilot8k", help="pilot8k = the scale test's validation and test games (keep it)")
     a = ap.parse_args(argv)
@@ -283,4 +286,9 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    # Exit hard: the work is done and every upload has been waited for, but a library thread (Hugging Face upload
+    # workers) can keep the interpreter alive after main() returns. A Kaggle commit then shows "Running" and burns GPU
+    # quota with nothing happening. os._exit ends the process now, whatever threads remain.
+    sys.stdout.flush(); sys.stderr.flush()
+    os._exit(code or 0)

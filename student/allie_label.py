@@ -216,3 +216,5 @@ def main(argv=None):
 
 if __name__ == "__main__":
     main()
+    sys.stdout.flush(); sys.stderr.flush()
+    os._exit(0)          # uploads were waited for; do not let a lingering library thread keep the process alive
