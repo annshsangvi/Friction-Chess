@@ -12,7 +12,7 @@ legal moves in encode.legal_abs order, 0 pad), wdl [n, 3] fp16 (mover's win/draw
 """
 from __future__ import annotations
 
-import argparse, json, sys, time
+import argparse, json, os, sys, time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -170,6 +170,10 @@ def main(argv=None):
     ap.add_argument("--token-budget", type=int, default=1600)
     ap.add_argument("--shard-games", type=int, default=250)
     ap.add_argument("--probe", action="store_true", help="self-check and time 40 games, label nothing")
+    ap.add_argument("--hf-repo", help="private Hugging Face repo: each shard is uploaded as it finishes, and shards "
+                    "already there are skipped (needs HF_TOKEN)")
+    ap.add_argument("--hf-prefix", default="labels", help="folder inside the repo")
+    ap.add_argument("--max-hours", type=float, default=7.0, help="stop cleanly after this long (rerun to continue)")
     a = ap.parse_args(argv)
     games = [json.loads(l) for l in open(a.games) if l.strip()]
     m = load_allie(a.repo)
@@ -186,18 +190,28 @@ def main(argv=None):
                           "peak_gpu_gb": round(torch.cuda.max_memory_allocated() / 1e9, 1),
                           "estimate_minutes_for_all_games": round(el / len(sub) * len(games) / 60, 1)}))
         return
-    a.out.mkdir(parents=True, exist_ok=True)
+    from .checkpoint import Store, TimeGuard
+    store = Store(a.out, repo=a.hf_repo, prefix=a.hf_prefix)
+    guard = TimeGuard(a.max_hours)
+    remote = set(store.remote_names())
     for s0 in range(0, len(games), a.shard_games):
         f = a.out / f"shard_{s0 // a.shard_games:05d}.npz"
-        if f.exists():
+        if store.has(f.name, remote):
             continue
+        if guard.stop():
+            store.wait()
+            print(f"time guard: stopped after {guard.elapsed_h():.2f} h with shards saved; run again to continue")
+            return
         chunk = games[s0: s0 + a.shard_games]
         got = {i: (p, w) for i, p, w in label_all(chunk, ops, a.token_budget)}
         keep = [i for i in range(len(chunk)) if i in got]
-        np.savez(f, gid=np.array([chunk[i]["id"] for i in keep]), count=np.array([len(got[i][0]) for i in keep]),
+        np.savez(a.out / ('tmp_' + f.name), gid=np.array([chunk[i]["id"] for i in keep]), count=np.array([len(got[i][0]) for i in keep]),
                  p=np.concatenate([got[i][0] for i in keep]), wdl=np.concatenate([got[i][1] for i in keep]))
+        os.replace(a.out / ("tmp_" + f.name), f)              # atomic: a half-written shard never counts as done
+        store.put_file(f)
         print("saved", f, flush=True)
-    print("labelling finished")
+    store.wait()
+    print("labelling finished" + (f" ({store.upload_errors} uploads FAILED, see above)" if store.upload_errors else ""))
 
 
 if __name__ == "__main__":

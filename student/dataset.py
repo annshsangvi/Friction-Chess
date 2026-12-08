@@ -157,7 +157,14 @@ def main(argv=None):
     ap.add_argument("--to-dir", action="store_true", help="scale build: --out is a folder of memory-mapped arrays")
     ap.add_argument("--split", default="frac", choices=["frac", "pilot8k"])
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--hf-repo", help="first download any label shards that exist only in this private repo (fresh session)")
+    ap.add_argument("--hf-prefix", default="labels")
     a = ap.parse_args(argv)
+    if a.hf_repo:
+        from .checkpoint import Store
+        st = Store(a.labels, repo=a.hf_repo, prefix=a.hf_prefix)
+        got = [st.fetch(n) for n in st.remote_names() if n.startswith("shard_") and n.endswith(".npz")]
+        print(f"label shards available locally: {len(list(Path(a.labels).glob('shard_*.npz')))} ({len(got)} in the repo)")
     games = [json.loads(l) for l in open(a.games) if l.strip()]
     if a.to_dir:
         build_to_dir(games, load_labels(a.labels), a.out, mode=a.split, workers=a.workers)

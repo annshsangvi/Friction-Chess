@@ -28,14 +28,25 @@ def main(argv=None):
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--ckpt", type=Path, default=Path("/kaggle/working/scale_ckpt.pt"))
     ap.add_argument("--save-model", type=Path, default=Path("/kaggle/working/student_scale.pt"))
+    ap.add_argument("--hf-repo", help="private Hugging Face repo for checkpoints (needs HF_TOKEN); resumes from it")
+    ap.add_argument("--max-hours", type=float, default=7.0, help="save and stop cleanly after this long; rerun to continue")
+    ap.add_argument("--ckpt-minutes", type=float, default=20.0)
     a = ap.parse_args(argv)
+    from .checkpoint import Store, TimeGuard
+    store = Store(Path(str(a.ckpt) + "_dir"), repo=a.hf_repo, prefix=f"train_{a.preset}")
+    guard = TimeGuard(a.max_hours)
     splits = dataset.load(a.data)
     out = {"args": {k: str(v) for k, v in vars(a).items()}, "pilot": PILOT}
     out["allie_on_test"] = teacher_scores(to_device(splits["test"], "cpu"))
     print("Allie on the test positions:", out["allie_on_test"], "(pilot test: top-1 60.90, log-loss 1.141)")
     res, _ = train(splits, "soft", preset=a.preset, epochs=a.epochs, bs=a.bs, lr=a.lr, device=a.device,
-                   ckpt=str(a.ckpt), save_model=str(a.save_model))
+                   store=store, guard=guard, ckpt_minutes=a.ckpt_minutes, save_model=str(a.save_model))
     out["scale"] = res
+    if res.get("stopped"):
+        msg = f"STOPPED by the time guard at step {res['global_step']}; progress is saved. Run the notebook again to continue."
+        print(msg)
+        a.out.write_text(json.dumps({**out, "status": msg}, indent=1))
+        return
     n = len(splits["train"]["ply"])
     t = res["test"]
     out["summary"] = {

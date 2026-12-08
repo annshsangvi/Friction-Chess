@@ -268,7 +268,7 @@ def test_pilot8k_split_and_memmap_training_and_resume(tmp_path):
     ck = tmp_path / "c.pt"
     quiet = dict(preset="toy", bs=64, device="cpu", log=lambda *_: None, ckpt=str(ck), log_every=0)
     r1, _ = strain.train(sp, "soft", epochs=2, **quiet)
-    assert ck.exists()
+    assert Path(str(ck) + "_dir").exists()
     msgs = []
     quiet["log"] = msgs.append
     r2, _ = strain.train(sp, "soft", epochs=3, save_model=str(tmp_path / "m.pt"), **quiet)   # resumes after epoch 2
