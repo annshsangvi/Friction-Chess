@@ -273,3 +273,25 @@ def test_pilot8k_split_and_memmap_training_and_resume(tmp_path):
     quiet["log"] = msgs.append
     r2, _ = strain.train(sp, "soft", epochs=3, save_model=str(tmp_path / "m.pt"), **quiet)   # resumes after epoch 2
     assert any("resumed" in m for m in msgs) and (tmp_path / "m.pt").exists()
+
+
+def test_engine_compare_inputs_match_training_rows(tmp_path):
+    """The live wrapper must build exactly the inputs the student was trained on (dataset rows from game_arrays)."""
+    from student import engine_compare as ec
+    g = mk_game()
+    rows = encode.game_arrays(g)
+    ucis = g["m"].split()
+    m = smodel.make("toy")
+    torch.save({"model": m.state_dict(), "preset": "toy", "kw": {}}, tmp_path / "s.pt")
+    pol = ec.StudentPolicy(tmp_path / "s.pt", "cpu")
+    pol.ctx = ec.Ctx(g["w"], g["b"], g["tc"], g["clk"])
+    for r in range(len(rows["ply"])):
+        k = int(rows["ply"][r])
+        b = chess.Board()
+        for u in ucis[:k]:
+            b.push_uci(u)
+        hist, glob = pol._inputs(b)
+        assert (hist == rows["boards"][r]).all()
+        assert np.allclose(glob, rows["glob"][r])
+        d = pol.predict(b)
+        assert set(d) == set(b.legal_moves) and abs(sum(d.values()) - 1) < 1e-5
