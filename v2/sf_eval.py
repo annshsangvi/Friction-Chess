@@ -18,6 +18,7 @@ import chess
 import chess.engine
 
 MATE_CP = 10_000
+MAX_SEARCH_S = 60.0   # safety cap: a depth-limited search can very rarely run away (seen once at 30+ min)
 
 
 def win_prob(cp: float) -> float:
@@ -84,7 +85,7 @@ class Evaluator:
         if n == 0:
             return []
         self.calls += 1
-        infos = self.engine.analyse(board, chess.engine.Limit(depth=depth), multipv=n)
+        infos = self.engine.analyse(board, chess.engine.Limit(depth=depth, time=MAX_SEARCH_S), multipv=n)
         if isinstance(infos, dict):
             infos = [infos]
         lines = []
@@ -108,6 +109,6 @@ class Evaluator:
         key = (_key(board), depth)
         if key not in self._value_cache:
             self.calls += 1
-            info = self.engine.analyse(board, chess.engine.Limit(depth=depth))
+            info = self.engine.analyse(board, chess.engine.Limit(depth=depth, time=MAX_SEARCH_S))
             self._value_cache[key] = int(info["score"].relative.score(mate_score=MATE_CP))
         return self._value_cache[key]
