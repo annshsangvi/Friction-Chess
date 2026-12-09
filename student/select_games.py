@@ -22,7 +22,7 @@ Rerunning regenerates exactly the same games (the selection is deterministic) an
 """
 from __future__ import annotations
 
-import argparse, io, json, re, sys, time
+import argparse, io, json, os, re, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -154,6 +154,242 @@ def select_lichess(lines, train_quota, test_quota, test_from=28, days=30, sink=N
     return {"read": seen, "train_per_band": tr.n, "test_per_band": te.n}
 
 
+# ------------------------------------------------------------------ fast path: parallel download + parallel scan
+# The first big run spent 7 GPU hours waiting here: one Python thread read the month line by line from one HTTP
+# stream while both GPUs idled. The fast path below (1) downloads the month in parallel byte ranges a few parts
+# ahead, (2) scans 32 MB blocks of games in several worker processes, (3) applies exactly the same Pace rules in
+# the same file order, so it keeps exactly the games the slow path keeps (chunks saved earlier stay valid).
+B_SPEED = re.compile(rb'\[Event "[^"]*?(UltraBullet|Bullet|Blitz|Rapid|Classical)')
+B_HDR = {k: re.compile(rb'\[%s "([^"]*)"\]' % k.encode()) for k in
+         ("WhiteElo", "BlackElo", "TimeControl", "Termination", "UTCDate", "UTCTime")}
+B_GAME = re.compile(rb"\n\[Event ")
+
+
+def _b(rx, buf, s, e):
+    m = rx.search(buf, s, e)
+    return m.group(1) if m else None
+
+
+def quick_block(job):
+    """Worker: every game in a block that passes lichess_quick -> arrays (start, end, band, test, hour)."""
+    import numpy as np
+    buf, test_from = job
+    starts = [0] + [m.start() + 1 for m in B_GAME.finditer(buf)]
+    ends = starts[1:] + [len(buf)]
+    out = [], [], [], [], []
+    for s, e in zip(starts, ends):
+        if buf.find(b"[%clk", s, e) < 0 or buf.find(b"[FEN ", s, e) >= 0:
+            continue
+        m = B_SPEED.search(buf, s, e)
+        if not m or m.group(1) == b"UltraBullet":
+            continue
+        term, tc = _b(B_HDR["Termination"], buf, s, e), _b(B_HDR["TimeControl"], buf, s, e)
+        if term not in (b"Normal", b"Time forfeit") or not tc or b"+" not in tc:
+            continue
+        try:
+            w, bl = int(_b(B_HDR["WhiteElo"], buf, s, e)), int(_b(B_HDR["BlackElo"], buf, s, e))
+        except (TypeError, ValueError):
+            continue
+        band = band_of((w + bl) / 2)
+        date, tm = _b(B_HDR["UTCDate"], buf, s, e), _b(B_HDR["UTCTime"], buf, s, e)
+        if band is None or not date or not tm:
+            continue
+        day, hr = int(date[8:10]), int(tm[:2])
+        test = day >= test_from
+        out[0].append(s); out[1].append(e); out[2].append(band); out[3].append(test)
+        out[4].append((day - (test_from if test else 1)) * 24 + hr)
+    return (np.array(out[0], np.int64), np.array(out[1], np.int64), np.array(out[2], np.int8),
+            np.array(out[3], bool), np.array(out[4], np.int64), len(starts))
+
+
+def _full_game(buf, s, e):
+    text = buf[s:e].decode("utf-8", errors="replace")
+    h = headers(text)
+    mc = moves_and_clocks(text, need_clocks=True)
+    if mc is None:
+        return None
+    w, b = int(h["WhiteElo"]), int(h["BlackElo"])
+    return {"id": h["Site"].rsplit("/", 1)[-1], "m": " ".join(mc[0]), "w": w, "b": b, "tc": h["TimeControl"],
+            "clk": mc[1], "res": h["Result"], "src": "lichess", "band": band_of((w + b) / 2), "date": h["UTCDate"]}
+
+
+def select_lichess_fast(blocks, train_quota, test_quota, test_from=28, days=30, sink=None, log=print, workers=3,
+                        log_every_s=120):
+    """Same result as select_lichess, from an iterator of byte blocks that each end on a game boundary."""
+    import collections, multiprocessing as mp
+    import numpy as np
+    train_hours, test_hours = (test_from - 1) * 24, (days - test_from + 1) * 24
+    tr, te = Pace(train_quota, train_hours), Pace(test_quota, test_hours)
+    seen, nbytes, t0, last = 0, 0, time.time(), time.time()
+    pool = mp.get_context("spawn").Pool(max(1, workers))   # spawn: upload threads exist, fork could deadlock
+    pending = collections.deque()
+    it = iter(blocks)
+
+    def handle(buf, res):
+        s_, e_, band, test, hour, n = res
+        got = []
+        for is_test, pace in ((False, tr), (True, te)):
+            for b in range(len(BANDS)):
+                if pace.n[b] >= pace.quota:
+                    continue
+                idx = np.nonzero((test == is_test) & (band == b))[0]
+                if not len(idx):
+                    continue
+                thr = pace.quota * np.minimum(1.0, (hour[idx] + 1) / pace.hours)
+                j = 0
+                while j < len(idx) and pace.n[b] < pace.quota:
+                    ok = np.nonzero(thr[j:] > pace.n[b])[0]
+                    if not len(ok):
+                        break
+                    j += int(ok[0])
+                    i = idx[j]
+                    g = _full_game(buf, int(s_[i]), int(e_[i]))
+                    if g is not None:
+                        pace.n[b] += 1
+                        got.append((int(s_[i]), is_test, g))
+                    j += 1
+        for _, is_test, g in sorted(got, key=lambda x: x[0]):
+            sink("test" if is_test else "train", g)
+        return n
+
+    try:
+        done = False
+        while not done or pending:
+            while not done and len(pending) < 2 * max(1, workers):
+                buf = next(it, None)
+                if buf is None:
+                    done = True
+                    break
+                pending.append((buf, pool.apply_async(quick_block, ((buf, test_from),))))
+            if not pending:
+                break
+            buf, ar = pending.popleft()
+            seen += handle(buf, ar.get())
+            nbytes += len(buf)
+            if time.time() - last > log_every_s:
+                last, dt = time.time(), time.time() - t0
+                log(f"  scanned {seen:,} games, {nbytes / 1e9:.1f} GB ({seen / dt:,.0f} games/s, {nbytes / 1e6 / dt:.0f} MB/s)"
+                    f": train {sum(tr.n):,}/{tr.quota * len(BANDS):,}, test {sum(te.n):,}")
+            if tr.full() and te.full():
+                break
+    finally:
+        pool.terminate()
+    log(f"lichess: read {seen:,} games in {(time.time() - t0) / 60:.0f} min; kept train {tr.n} test {te.n}")
+    return {"read": seen, "train_per_band": tr.n, "test_per_band": te.n}
+
+
+def cut_blocks(raw_chunks, block=32 << 20):
+    """Bytes pieces -> blocks of about `block` bytes that end just before a line starting with '[Event '."""
+    buf = bytearray()
+    for piece in raw_chunks:
+        buf += piece
+        if len(buf) >= block:
+            cut = buf.rfind(b"\n[Event ")
+            if cut > 0:
+                yield bytes(buf[:cut + 1])
+                del buf[:cut + 1]
+    if buf:
+        yield bytes(buf)
+
+
+def file_pieces(path, size=8 << 20):
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(size)
+            if not b:
+                return
+            yield b
+
+
+class NoRanges(Exception):
+    """The server does not offer byte ranges: fall back to one stream."""
+
+
+class PartsFile:
+    """Downloads a URL in byte-range parts with several threads, at most `ahead` parts in front of the reader
+    (on disk in `tmp`), and reads them back in order as one file; each part is deleted once read."""
+
+    def __init__(self, url, tmp, part_mb=256, threads=8, ahead=16, log=print, part_bytes=None):
+        import requests
+        from concurrent.futures import ThreadPoolExecutor
+        self.url, self.tmp, self.log = url, Path(tmp), log
+        self.tmp.mkdir(parents=True, exist_ok=True)
+        h = requests.head(url, allow_redirects=True, timeout=60)
+        h.raise_for_status()
+        self.url = h.url
+        if h.headers.get("Accept-Ranges", "").lower() != "bytes" or "Content-Length" not in h.headers:
+            raise NoRanges(url)
+        self.size = int(h.headers["Content-Length"])
+        ps = part_bytes or part_mb << 20
+        self.parts = [(a, min(a + ps, self.size) - 1) for a in range(0, self.size, ps)]
+        self.ex = ThreadPoolExecutor(threads)
+        self.fut, self.ahead, self.i, self.cur, self.got, self.t0 = {}, ahead, 0, None, 0, time.time()
+        log(f"downloading {self.size / 1e9:.1f} GB in {len(self.parts)} parts, {threads} at a time")
+        self._fill()
+
+    def _get(self, k):
+        import requests
+        a, b = self.parts[k]
+        p = self.tmp / f"part_{k:05d}"
+        for attempt in range(8):
+            try:
+                with requests.get(self.url, headers={"Range": f"bytes={a}-{b}"}, stream=True, timeout=120) as r:
+                    if r.status_code != 206:
+                        raise IOError(f"range request answered {r.status_code}")
+                    with open(p, "wb") as f:
+                        for c in r.iter_content(1 << 20):
+                            f.write(c)
+                if p.stat().st_size == b - a + 1:
+                    return p
+                raise IOError("short part")
+            except Exception as e:
+                self.log(f"  part {k} attempt {attempt + 1} failed ({type(e).__name__}: {e})")
+                time.sleep(min(60, 2 ** attempt))
+        raise IOError(f"part {k} failed 8 times")
+
+    def _fill(self):
+        for k in range(self.i, min(len(self.parts), self.i + self.ahead)):
+            if k not in self.fut:
+                self.fut[k] = self.ex.submit(self._get, k)
+
+    def read(self, n=-1):
+        while True:
+            if self.cur is None:
+                if self.i >= len(self.parts):
+                    return b""
+                p = self.fut.pop(self.i).result()
+                self.cur = (open(p, "rb"), p)
+                self.i += 1
+                self._fill()
+            data = self.cur[0].read(n if n and n > 0 else 1 << 24)
+            if data:
+                self.got += len(data)
+                return data
+            self.cur[0].close()
+            self.cur[1].unlink()
+            self.cur = None
+            if self.i % 8 == 0:
+                dt = time.time() - self.t0
+                self.log(f"  downloaded+read {self.got / 1e9:.1f}/{self.size / 1e9:.1f} GB ({self.got / 1e6 / dt:.0f} MB/s)")
+
+    def close(self):
+        self.ex.shutdown(wait=False, cancel_futures=True)
+
+
+def zst_pieces(fileobj, size=16 << 20):
+    import zstandard
+    d = zstandard.ZstdDecompressor()
+    try:
+        r = d.stream_reader(fileobj, read_across_frames=True)
+    except TypeError:
+        r = d.stream_reader(fileobj)
+    while True:
+        b = r.read(size)
+        if not b:
+            return
+        yield b
+
+
 def otb_candidates(lines, min_each=2200, min_avg=2300):
     """Over-the-board games from a broadcast export: standard start, both ratings known and high."""
     out = []
@@ -225,7 +461,8 @@ def write_one(store, name, games):
     store.put_file(p, wait=True)
 
 
-def run_lichess(store, month, train_positions, test_games, log=print, lines=None, test_from=28):
+def run_lichess(store, month, train_positions, test_games, log=print, lines=None, test_from=28, path=None,
+                workers=3, tmp=None):
     """Select and save; returns the summary. Skips everything if lichess_done.json exists."""
     if store.has("lichess_done.json"):
         return json.loads(store.fetch("lichess_done.json").read_text())
@@ -236,17 +473,38 @@ def run_lichess(store, month, train_positions, test_games, log=print, lines=None
     test = []
     log(f"lichess {month}: {per_band_games:,} training games per band x {len(BANDS)} bands, "
         f"{test_games // len(BANDS):,} test games per band; {len(done)} chunks already saved")
+    sink = lambda kind, g: w.add(g) if kind == "train" else test.append(g)
     for attempt in range(1, 4):
+        pf = None
         try:
-            src = lines if lines is not None else stream_lines(LICHESS_URL.format(month=month))
             w.buf, w.i, test = [], 0, []
-            summ = select_lichess(src, per_band_games, test_games // len(BANDS), test_from=test_from,
-                                  sink=lambda kind, g: w.add(g) if kind == "train" else test.append(g), log=log)
+            if lines is not None:                               # tests: the old line-by-line path
+                summ = select_lichess(lines, per_band_games, test_games // len(BANDS), test_from=test_from,
+                                      sink=sink, log=log)
+            else:
+                if path is not None:
+                    pieces = zst_pieces(open(path, "rb")) if str(path).endswith(".zst") else file_pieces(path)
+                else:
+                    url = LICHESS_URL.format(month=month)
+                    try:
+                        pf = PartsFile(url, Path(tmp or store.dir / "_download"), log=log)
+                        pieces = zst_pieces(pf)
+                    except NoRanges:
+                        import requests
+                        log("server offers no byte ranges: one download stream")
+                        r = requests.get(url, stream=True, timeout=60)
+                        r.raise_for_status()
+                        pieces = zst_pieces(r.raw)
+                summ = select_lichess_fast(cut_blocks(pieces), per_band_games, test_games // len(BANDS),
+                                           test_from=test_from, sink=sink, log=log, workers=workers)
             break
         except Exception as e:
-            if lines is not None or attempt == 3:
+            if lines is not None or path is not None or attempt == 3:
                 raise
-            log(f"lichess stream failed ({type(e).__name__}: {e}); restarting the month (attempt {attempt + 1})")
+            log(f"lichess download failed ({type(e).__name__}: {e}); restarting the month (attempt {attempt + 1})")
+        finally:
+            if pf is not None:
+                pf.close()
     w.flush()
     write_one(store, "test_sep.jsonl", test)
     summ.update(month=month, chunks=w.i, test_games=len(test))
@@ -315,7 +573,10 @@ def main(argv=None):
     ap.add_argument("--otb-last", default="2026-10")
     ap.add_argument("--otb-test", default="2026-11")
     ap.add_argument("--skip-otb", action="store_true")
-    ap.add_argument("--lichess-file", help="tests: read this PGN instead of downloading the month")
+    ap.add_argument("--lichess-file", help="read this PGN (or .pgn.zst) instead of downloading the month")
+    ap.add_argument("--slow-path", action="store_true", help="tests: the old one-thread line reader")
+    ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) - 1), help="scan processes")
+    ap.add_argument("--tmp", help="where download parts wait (default <dir>/_download)")
     ap.add_argument("--test-from", type=int, default=28, help="first day of the held-back test days")
     ap.add_argument("--chunk", type=int, default=CHUNK, help="games per chunk file")
     a = ap.parse_args(argv)
@@ -323,11 +584,15 @@ def main(argv=None):
     from .checkpoint import Store
     store = Store(a.dir, repo=a.hf_repo, prefix=a.hf_prefix)
     log = lambda s: print(s, flush=True)
-    lines = open(a.lichess_file, errors="replace") if a.lichess_file else None
-    run_lichess(store, a.month, a.train_positions, a.test_games, log=log, lines=lines, test_from=a.test_from)
-    if not a.skip_otb:
+    lines = open(a.lichess_file, errors="replace") if a.lichess_file and a.slow_path else None
+    path = a.lichess_file if a.lichess_file and not a.slow_path else None
+    if not a.skip_otb:              # small files, minutes: done first so labelling can start on them early
         run_otb(store, month_range(a.otb_first, a.otb_last), a.otb_test, a.otb_games, log=log)
+    run_lichess(store, a.month, a.train_positions, a.test_games, log=log, lines=lines, test_from=a.test_from,
+                path=path, workers=a.workers, tmp=a.tmp)
     store.wait()
+    if store.upload_errors:
+        sys.exit(f"{store.upload_errors} uploads failed: run again (finished files are skipped)")
     log("selection finished")
 
 

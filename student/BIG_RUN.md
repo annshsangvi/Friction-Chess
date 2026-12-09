@@ -17,11 +17,18 @@ and find out whether the 26M model is worth being 2.5x slower than the 7.3M one 
 Gates (printed in `RESULTS_BIG.txt`): s6v2 must beat 57.49% on `test_pilot` by 1+ point (else more data alone is not
 enough); m23v2 is kept only if it beats s6v2 by 2+ points.
 
-## Run (Kaggle)
-1. Import `student/kaggle_big_run.ipynb` (branch `claude/project-thread-xd9lsg`). Right panel: **GPU T4 x2**, **Internet On**,
-   Add-ons > Secrets: `HF_TOKEN` ticked.
-2. Save Version > **Save & Run All (Commit)**. Close the tab.
-3. When it ends, open Output > `RESULTS_BIG.txt`. If it says **STOPPED**, Save & Run All again. Expect 3-4 sessions.
+## Run (Kaggle): two notebooks
+Session 1 of the first launch (9 Dec) spent all 7 GPU hours in labelling with both GPUs mostly idle: game selection read the
+30 GB month through one download stream and the GPUs waited for it. Selection now runs on its own, on the CPU:
+
+1. **Step 1, CPU only (no GPU hours):** import `student/kaggle_big_select.ipynb`. Save dialog > Advanced Settings:
+   **Accelerator None**, **Internet On**; Secrets: `HF_TOKEN`. Save & Run All (Commit). It downloads the month in 8 parallel
+   byte ranges, scans it on all cores (same games as before, so files from the first run are kept) and ends with
+   **SELECTION FINISHED**. If not, run it again.
+2. **Step 2, GPU T4 x2:** import `student/kaggle_big_run.ipynb`, Accelerator **GPU T4 x2**, Internet On, `HF_TOKEN`.
+   It stops in its first minute if step 1 has not finished. Both GPUs then only label (about 2-3 h for what is left),
+   build, and train side by side.
+3. When it ends, open Output > `RESULTS_BIG.txt`. If it says **STOPPED**, Save & Run All again.
 
 ## Local check (no GPU)
     python -m pytest -q student/tests       # includes a full CPU run: selection, 2 labelling workers, build, 2 models side by side, rerun

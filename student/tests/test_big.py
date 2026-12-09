@@ -170,3 +170,51 @@ def test_run_big_end_to_end_two_workers(tmp_path):
     assert len(logs) == 2 and all("positions" in t for t in logs.values())      # both workers labelled files
     r2 = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=600)
     assert r2.returncode == 0 and "already done" in r2.stdout and "finished earlier" in r2.stdout
+
+
+# ------------------------------------------------------------------ fast selection (parallel download + scan)
+def test_fast_selection_equals_slow(tmp_path):
+    """The fast path must keep exactly the games the old path keeps (files saved by the first run stay valid),
+    also when games are out of time order and blocks cut through the file at odd places."""
+    import random
+    from student import select_games as sg
+    games = list(sg.iter_game_texts(io.StringIO(synth_pgn(1200, seed=7))))
+    random.Random(2).shuffle(games)
+    txt = "".join(g.rstrip("\n") + "\n\n" for g in games)
+    p = tmp_path / "m.pgn"; p.write_text(txt)
+    for tq, teq, blk in [(30, 8, 1 << 13), (400, 60, 1 << 16)]:
+        A, B = [], []
+        sa = sg.select_lichess(io.StringIO(txt), tq, teq, sink=lambda k, g: A.append((k, g)), log=lambda *_: None)
+        sb = sg.select_lichess_fast(sg.cut_blocks(sg.file_pieces(p, 1 << 11), blk), tq, teq,
+                                    sink=lambda k, g: B.append((k, g)), log=lambda *_: None, workers=2)
+        assert A and A == B and sa["train_per_band"] == sb["train_per_band"]
+
+
+def test_parts_download_over_http_ranges(tmp_path):
+    """PartsFile + zstd: a local server that answers byte ranges; parts are deleted after reading."""
+    import http.server, threading, zstandard
+    from student import select_games as sg
+    raw = synth_pgn(300, seed=9).encode()
+    comp = zstandard.ZstdCompressor().compress(raw)
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_HEAD(self):
+            self.send_response(200); self.send_header("Content-Length", str(len(comp)))
+            self.send_header("Accept-Ranges", "bytes"); self.end_headers()
+
+        def do_GET(self):
+            a, b = map(int, self.headers["Range"].split("=")[1].split("-"))
+            body = comp[a:b + 1]
+            self.send_response(206); self.send_header("Content-Length", str(len(body))); self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    pf = sg.PartsFile(f"http://127.0.0.1:{srv.server_port}/m.pgn.zst", tmp_path / "parts", threads=3, ahead=4,
+                      log=lambda *_: None, part_bytes=4096)
+    out = b"".join(sg.zst_pieces(pf, 5000))
+    pf.close(); srv.shutdown()
+    assert out == raw and len(pf.parts) > 4 and not list((tmp_path / "parts").iterdir())

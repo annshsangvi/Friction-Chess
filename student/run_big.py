@@ -247,6 +247,13 @@ class Run:
 
     def stage_label(self):
         names = {f.name for f in self.games.dir.iterdir()} | set(self.games.remote_names())
+        selected = "lichess_done.json" in names and ("otb_done.json" in names or self.a.skip_otb)
+        if not selected and not (self.a.lichess_file or self.a.select_here):
+            # Never let GPUs wait on the download again: selection runs in its own CPU-only notebook.
+            log("games are not selected yet: run student/kaggle_big_select.ipynb (CPU only) first; stopping now")
+            self.lines.append("NOT STARTED: games are not selected yet. Run kaggle_big_select.ipynb (CPU only, no GPU "
+                              "hours) until it prints SELECTION FINISHED, then run this notebook again.")
+            return False
         if "lichess_done.json" in names and ("otb_done.json" in names or self.a.skip_otb):
             have = {f.name for f in self.labels.dir.iterdir()} | set(self.labels.remote_names())
             todo = [n for n in names if n.endswith(".jsonl") and n.replace(".jsonl", ".npz") not in have]
@@ -433,7 +440,9 @@ def main(argv=None):
     ap.add_argument("--train-positions", type=float, default=12e6)
     ap.add_argument("--otb-games", type=int, default=42000)
     ap.add_argument("--skip-otb", action="store_true")
-    ap.add_argument("--lichess-file", help="tests: a local PGN instead of the Lichess download")
+    ap.add_argument("--lichess-file", help="tests: a local PGN instead of the Lichess download (selects here)")
+    ap.add_argument("--select-here", action="store_true",
+                    help="select games inside this run instead of requiring kaggle_big_select.ipynb first")
     ap.add_argument("--chunk", type=int, help="games per chunk file (default 2000)")
     ap.add_argument("--presets", help="comma list (default s6v2,m23v2)")
     ap.add_argument("--epochs", type=int, help="override the per-model default (s6v2 3, m23v2 2)")
