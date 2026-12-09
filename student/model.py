@@ -14,7 +14,7 @@ from .encode import FROM, GLOB, GLOBX, HIST, N_MOVES, PROMO, TO, TT_BINS
 
 PRESETS = {"toy": dict(d=64, layers=2, heads=4), "s6": dict(d=256, layers=8, heads=8), "m23": dict(d=512, layers=8, heads=8)}
 # Recipe v2 (see the architecture report): same sizes, new parts. "nogab" = v2 without the attention bias (Run B).
-PRESETS_V2 = {"toyv2": dict(d=64, layers=2, heads=4, gab_dim=16),
+PRESETS_V2 = {"toyv2": dict(d=64, layers=2, heads=4, gab_dim=16), "toyv2b": dict(d=48, layers=2, heads=4, gab_dim=8),
               "s6v2": dict(d=256, layers=8, heads=8, gab_dim=64),
               "s6v2_nogab": dict(d=256, layers=8, heads=8, gab_dim=0),
               "m23v2": dict(d=512, layers=8, heads=16, gab_dim=128)}
@@ -139,14 +139,15 @@ class StudentV2(nn.Module):
     - a third head: think-time class (63 bins) from the global token."""
     v2 = True
 
-    def __init__(self, d=256, layers=8, heads=8, gab_dim=64, clock_drop=0.1):
+    def __init__(self, d=256, layers=8, heads=8, gab_dim=64, clock_drop=0.1, src=False):
         super().__init__()
-        self.clock_drop = clock_drop
+        self.clock_drop, self.src = clock_drop, src
         self.sq_in = nn.Linear(HIST * 12, d)
         self.sq_pos = nn.Parameter(torch.randn(64, d) * 0.02)
         self.rating_sq = nn.Sequential(nn.Linear(2, 64), nn.GELU(), nn.Linear(64, d))
         n_clock = 3 * 13 + 3                            # 3 Fourier-coded clocks + 3 known flags
-        self.glob_in = nn.Sequential(nn.Linear(GLOB + n_clock, d), nn.GELU(), nn.Linear(d, d))
+        # src=True (big run): one more input, the game's source (0 online, 1 over-the-board), glob_x[:, 2]
+        self.glob_in = nn.Sequential(nn.Linear(GLOB + n_clock + int(src), d), nn.GELU(), nn.Linear(d, d))
         self.shared = nn.Parameter(torch.randn(64 * 64, gab_dim) * 0.02) if gab_dim else None
         self.blocks = nn.ModuleList(BlockV2(d, heads, gab_dim) for _ in range(layers))
         self.norm = nn.RMSNorm(d)
@@ -188,7 +189,8 @@ class StudentV2(nn.Module):
         x = F.one_hot(boards.long(), 13)[..., 1:].to(glob.dtype)
         x = x.permute(0, 2, 1, 3).reshape(x.shape[0], 64, HIST * 12)
         sq = self.sq_in(x) + self.sq_pos + self.rating_sq(glob[:, :2])[:, None]
-        h = torch.cat([sq, self.glob_in(torch.cat([glob, clk], 1))[:, None]], 1)
+        gin = [glob, clk] + ([glob_x[:, 2:3]] if self.src else [])
+        h = torch.cat([sq, self.glob_in(torch.cat(gin, 1))[:, None]], 1)
         for blk in self.blocks:
             h = blk(h, self.shared)
         h = self.norm(h)

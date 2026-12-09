@@ -79,7 +79,7 @@ def load(path):
 
 
 # ------------------------------------------------------------------ scale build: straight to disk, no big lists
-FIELDS = {"boards": ((8, 64), np.uint8), "glob": ((20,), np.float32), "glob_x": ((2,), np.float32), "tt": ((), np.int16),
+FIELDS = {"boards": ((8, 64), np.uint8), "glob": ((20,), np.float32), "glob_x": ((3,), np.float32), "tt": ((), np.int16),
           "legal": ((256,), np.int16),
           "target_pos": ((), np.int16), "ply": ((), np.int16), "p": ((256,), np.float16), "wdl": ((3,), np.float16)}
 

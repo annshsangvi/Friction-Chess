@@ -80,12 +80,17 @@ def evaluate(model, data, bs=2048):
     """Top-1, log-loss of the move played, (if labelled) agreement with Allie and KL(Allie || student);
     for recipe v2 also the think-time top-1 and log-loss on positions with a known think time."""
     model.eval()
-    n = len(data["ply"])
+    stream = hasattr(data, "fetch")
+    dev = next(model.parameters()).device
+    if stream:
+        from .bigdata import to_torch
+    n = len(data) if stream else len(data["ply"])
     s = dict(top1=0.0, nll=0.0, agree=0.0, kl=0.0, tt_top1=0.0, tt_nll=0.0, tt_n=0)
-    teacher = "p" in data
+    teacher = stream or "p" in data
     for i in range(0, n, bs):
-        b = {k: v[i: i + bs] for k, v in data.items()}
-        policy, _, tt = forward(model, b)
+        b = to_torch(data.fetch(np.arange(i, min(n, i + bs))), dev) if stream else {k: v[i: i + bs] for k, v in data.items()}
+        with torch.autocast(dev.type, dtype=torch.float16, enabled=stream and dev.type == "cuda"):
+            policy, _, tt = forward(model, b)
         z, valid = legal_logits(policy, b["legal"])
         logp = F.log_softmax(z, 1).masked_fill(~valid, 0.0)
         t = b["target_pos"].long()
@@ -199,11 +204,14 @@ def train(splits, mode, preset="s6", epochs=8, bs=512, lr=1e-3, a=0.7, T=1.0, de
     dev = torch.device(device)
     if store is None and ckpt:
         store = Store(Path(str(ckpt) + "_dir"), log=log)
-    tr, va, te = (to_device(splits[k], dev) for k in ("train", "val", "test"))
+    stream = hasattr(splits["train"], "fetch")          # big run: compact data read from disk in batches
+    prep = lambda x: x if (x is None or hasattr(x, "fetch")) else to_device(x, dev)
+    size = lambda x: 0 if x is None else (len(x) if hasattr(x, "fetch") else len(x["ply"]))
+    tr, va, te = (prep(splits.get(k)) for k in ("train", "val", "test"))
     model = make(preset, **kw).to(dev)
-    log(f"[{mode}] {preset}: {n_params(model) / 1e6:.1f}M parameters, {len(tr['ply'])} train / {len(va['ply'])} val / {len(te['ply'])} test positions")
+    log(f"[{mode}] {preset}: {n_params(model) / 1e6:.1f}M parameters, {size(tr)} train / {size(va)} val / {size(te)} test positions")
     opts = make_optimizers(model, lr, opt)
-    n = len(tr["ply"])
+    n = size(tr)
     steps_per = max(1, n // bs)
     total, warm = epochs * steps_per, max(1, min(300, epochs * steps_per // 10))
     scheds = [torch.optim.lr_scheduler.LambdaLR(o, lr_lambda(schedule, total, warm)) for o in opts]
@@ -242,10 +250,21 @@ def train(splits, mode, preset="s6", epochs=8, bs=512, lr=1e-3, a=0.7, T=1.0, de
     for ep in range(ep0, epochs):
         model.train()
         g = torch.Generator().manual_seed(seed * 100_003 + ep)       # shuffle order depends only on (seed, epoch)
-        perm = torch.randperm(n, generator=g).to(dev)
+        perm = torch.randperm(n, generator=g)
         start, tot = (i0, tot0) if ep == ep0 else (0, 0.0)
-        for i in range(start, steps_per):
-            b = {k: v[perm[i * bs: (i + 1) * bs]] for k, v in tr.items()}
+        if stream:
+            from .bigdata import batches
+            it = batches(tr, perm.numpy(), bs, dev, start)
+        else:
+            perm = perm.to(dev)
+            it = ((i, {k: v[perm[i * bs: (i + 1) * bs]] for k, v in tr.items()}) for i in range(start, steps_per))
+        t_ep, n_ep = time.time(), 0
+        for i, b in it:
+            n_ep += 1
+            if n_ep == 200:                      # speed and time-to-finish, once per epoch (runs are long)
+                rate = 200 * bs / (time.time() - t_ep)
+                left = ((steps_per - i) + (epochs - ep - 1) * steps_per) * bs / rate / 3600
+                log(f"[{mode}] speed {rate:,.0f} positions/s; this run needs about {left:.1f} more hours")
             with torch.autocast(dev.type, dtype=torch.float16, enabled=amp):
                 policy, wdl, tt = forward(model, b)
             loss = loss_fn(policy, wdl, b, mode, a, T, tt=tt)
@@ -314,5 +333,5 @@ def train(splits, mode, preset="s6", epochs=8, bs=512, lr=1e-3, a=0.7, T=1.0, de
             store.put_file(save_model, wait=True)
     if store:
         store.wait()
-    return {"mode": mode, "preset": preset, "best_val": best, "test": evaluate(model, te), "seconds": round(time.time() - t0),
+    return {"mode": mode, "preset": preset, "best_val": best, "test": evaluate(model, te) if te is not None else None, "seconds": round(time.time() - t0),
             "params_m": round(n_params(model) / 1e6, 2), "stopped": False}, model

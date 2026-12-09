@@ -70,9 +70,10 @@ def game_inputs(game, ops):
             torch.tensor(np.frombuffer(b"".join(boards), np.uint8).reshape(-1, 68).copy()))
 
 
-def label_batch(games, ops, ply_min=OPENING_PLIES):
+def label_batch(games, ops, ply_min=OPENING_PLIES, topk=None):
     """One forward over several whole games. Returns [(p [n,256] fp16, wdl [n,3] fp16)] per game, rows = plies
-    ply_min..N-1 (row r of a game's logits predicts move r - 10)."""
+    ply_min..N-1 (row r of a game's logits predicts move r - 10).
+    topk=k (big run): [(idx [n,k] int16 absolute vocabulary, -1 pad; prob [n,k] fp16, wdl [n,3] fp16)] instead."""
     import torch
     items, arrs = [], []
     for g in games:
@@ -91,6 +92,13 @@ def label_batch(games, ops, ply_min=OPENING_PLIES):
         zz = z[rows].gather(1, MOVE_START + legal.clamp(min=0)).masked_fill(~valid, float("-inf"))
         p = torch.softmax(zz.double(), 1).masked_fill(~valid, 0.0)
         wdl = torch.softmax(z[rows][:, WDL].double(), 1)
+        if topk:
+            v, o = p.topk(topk, dim=1)
+            idx = legal.gather(1, o)
+            idx = torch.where((v > 0) & (idx >= 0), idx, torch.full_like(idx, -1))
+            out.append((idx.short().cpu().numpy(), torch.where(idx >= 0, v, 0).half().cpu().numpy(),
+                        wdl.half().cpu().numpy()))
+            continue
         out.append((p.half().cpu().numpy(), wdl.half().cpu().numpy()))
     return out
 
@@ -110,7 +118,7 @@ def batches(games, token_budget):
         yield cur
 
 
-def label_all(games, ops, token_budget=1600, ply_min=OPENING_PLIES, log=print):
+def label_all(games, ops, token_budget=1600, ply_min=OPENING_PLIES, log=print, topk=None):
     """Label every game, halving the batch on a CUDA out-of-memory error. Yields (game index, p, wdl)."""
     import torch
     t0, done, positions, last = time.time(), 0, 0, 0
@@ -118,7 +126,7 @@ def label_all(games, ops, token_budget=1600, ply_min=OPENING_PLIES, log=print):
     while todo:
         idx = todo.pop(0)
         try:
-            res = label_batch([games[i] for i in idx], ops, ply_min)
+            res = label_batch([games[i] for i in idx], ops, ply_min, topk=topk)
         except torch.cuda.OutOfMemoryError:
             torch.cuda.empty_cache()
             if len(idx) == 1:
@@ -128,10 +136,10 @@ def label_all(games, ops, token_budget=1600, ply_min=OPENING_PLIES, log=print):
             todo = [idx[:h], idx[h:]] + todo
             log(f"  out of memory with {len(idx)} games, retrying with {h}")
             continue
-        for i, (p, w) in zip(idx, res):
-            yield i, p, w
+        for i, r in zip(idx, res):
+            yield (i,) + tuple(r)
             done += 1
-            positions += len(p)
+            positions += len(r[0])
         if done - last >= 40 or done == len(games):
             last = done
             el = time.time() - t0

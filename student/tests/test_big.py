@@ -1,0 +1,172 @@
+"""Big run: game selection, compact data (must equal the old format), streaming training, two-worker runner."""
+import io, json, sys
+from pathlib import Path
+
+import chess, chess.pgn
+import numpy as np
+import pytest
+import torch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from student import bigdata, encode, dataset, train as strain
+from student.tests.test_ab import random_game
+
+
+def fake_labels(games, k=bigdata.TOPK, ply_min=8, seed=0):
+    """Random teacher distributions over each position's legal moves, in both formats (full 256 and top-k)."""
+    rng = np.random.default_rng(seed)
+    full, top = {}, {}
+    for g in games:
+        a = encode.game_arrays(g, ply_min)
+        n = len(a["ply"])
+        p = rng.random((n, 256)) ** 4 * (a["legal"] >= 0)
+        p = (p / p.sum(1, keepdims=True)).astype(np.float16)
+        w = np.tile(np.array([0.5, 0.3, 0.2], dtype=np.float16), (n, 1))
+        full[g["id"]] = (p, w)
+        idx, pr = bigdata.topk_from_legal(p, a["legal"], k)
+        top[g["id"]] = (idx, pr, w)
+    return full, top
+
+
+def write_chunk(tmp, name, games, top):
+    gf = tmp / f"{name}.jsonl"
+    gf.write_text("".join(json.dumps(g) + "\n" for g in games))
+    lf = tmp / f"{name}.npz"
+    np.savez(lf, gid=np.array([g["id"] for g in games]), count=np.array([len(top[g["id"]][0]) for g in games]),
+             top_idx=np.concatenate([top[g["id"]][0] for g in games]), top_p=np.concatenate([top[g["id"]][1] for g in games]),
+             wdl=np.concatenate([top[g["id"]][2] for g in games]))
+    return gf, lf
+
+
+def test_compact_batches_equal_old_format(tmp_path):
+    rng = np.random.default_rng(1)
+    games = [random_game(f"g{i}", rng, plies=int(rng.integers(20, 60))) for i in range(12)]
+    games[3]["src"] = "otb"
+    full, top = fake_labels(games, k=256)               # k=256: nothing outside the top-k, must match exactly
+    pairs = [write_chunk(tmp_path, "c0", games[:6], top), write_chunk(tmp_path, "c1", games[6:], top)]
+    counts = bigdata.build(pairs, {"train": tmp_path / "tr"}, workers=1, val=False, log=lambda *_: None)
+    ref = dataset.build(games, full)
+    old = {k: np.concatenate([ref[s][k] for s in ("train", "val", "test")]) for k in ref["train"] if k != "gid"}
+    # dataset.build splits 80/5/15 in order; concatenated back it is the same order as ours
+    d = bigdata.BigData(tmp_path / "tr")
+    assert len(d) == counts["train"] == len(old["ply"])
+    b = d.fetch(np.arange(len(d)))
+    assert (b["boards"] == old["boards"]).all()
+    assert np.allclose(b["glob"], old["glob"], atol=2e-3) and np.allclose(b["glob_x"], old["glob_x"], atol=2e-3)
+    assert (b["tt"] == old["tt"]).all() and (b["ply"] == old["ply"]).all()
+    for r in range(len(d)):
+        L = b["legal"][r][b["legal"][r] >= 0]
+        Lo = old["legal"][r][old["legal"][r] >= 0]
+        assert set(L.tolist()) == set(Lo.tolist())
+        assert L[b["target_pos"][r]] == Lo[old["target_pos"][r]]
+        po = dict(zip(Lo.tolist(), old["p"][r][: len(Lo)].astype(float)))
+        for j, mv in enumerate(L.tolist()):
+            assert abs(float(b["p"][r][j]) - po[mv]) < 2e-3
+    otb_rows = b["glob_x"][:, 2] == 1
+    assert otb_rows.sum() == len(games[3]["m"].split()) - 8
+
+
+def test_topk_leftover_is_spread():
+    p = np.zeros((1, 256), dtype=np.float32); legal = np.full((1, 256), -1)
+    legal[0, :40] = np.arange(40) * 3
+    p[0, :40] = 1 / 40
+    idx, pr = bigdata.topk_from_legal(p, legal, 32)
+    assert (idx >= 0).sum() == 32 and abs(pr.astype(float).sum() - 0.8) < 1e-3
+
+
+def test_streaming_training_and_resume(tmp_path):
+    from student.checkpoint import Store
+    rng = np.random.default_rng(2)
+    games = [random_game(f"s{i}", rng, plies=40) for i in range(30)]
+    _, top = fake_labels(games)
+    pairs = [write_chunk(tmp_path, "c", games, top)]
+    bigdata.build(pairs, {"train": tmp_path / "tr", "val": tmp_path / "va"}, workers=1, log=lambda *_: None)
+    if not (tmp_path / "va" / "ply.npy").exists() or len(bigdata.BigData(tmp_path / "va")) == 0:
+        bigdata.build(pairs, {"train": tmp_path / "va"}, workers=1, val=False, log=lambda *_: None)
+    sp = {"train": bigdata.BigData(tmp_path / "tr"), "val": bigdata.BigData(tmp_path / "va"),
+          "test": bigdata.BigData(tmp_path / "va")}
+    st = Store(tmp_path / "ck", log=lambda *_: None)
+    q = dict(preset="toyv2", epochs=2, bs=64, device="cpu", log=lambda *_: None, log_every=0, store=st,
+             opt="muon", schedule="linear", ema=True, src=True)
+    r, m = strain.train(sp, "soft", **q)
+    assert not r["stopped"] and r["test"]["n"] == len(sp["test"]) and 0 <= r["test"]["top1"] <= 100
+    t = bigdata.teacher_scores(sp["test"])
+    assert t["n"] == len(sp["test"])
+
+
+# ------------------------------------------------------------------ selection + the whole runner on CPU
+def synth_pgn(n=600, seed=0, otb=False):
+    """Lichess-style (or broadcast-style) PGN text with clocks, ratings across bands, dates across September."""
+    rng = np.random.default_rng(seed)
+    out = []
+    for i in range(n):
+        g = chess.pgn.Game()
+        speed = ["Bullet", "Blitz", "Rapid", "UltraBullet"][i % 4] if not otb else "Classical"
+        avg = int(rng.integers(800, 2900)) if not otb else int(rng.integers(2250, 2800))
+        day, hour = 1 + (i * 29) // n, int(rng.integers(0, 24))
+        g.headers.update({"Event": f"Rated {speed} game", "Site": f"https://lichess.org/g{seed}x{i:05d}",
+                          "WhiteElo": str(avg + 20), "BlackElo": str(avg - 20), "TimeControl": "60+0" if not otb else "5400+30",
+                          "Termination": ["Normal", "Time forfeit", "Abandoned"][i % 3] if not otb else "Normal",
+                          "UTCDate": f"2026.09.{day:02d}", "UTCTime": f"{hour:02d}:00:00", "Result": "1-0"})
+        b, node, left = chess.Board(), g, [60, 60]
+        for k in range(int(rng.integers(18, 50))):
+            moves = list(b.legal_moves)
+            if not moves:
+                break
+            m = moves[rng.integers(len(moves))]
+            node = node.add_variation(m); b.push(m)
+            left[k % 2] = max(1, left[k % 2] - int(rng.integers(0, 3)))
+            if not otb:
+                node.set_clock(left[k % 2])
+        out.append(str(g))
+    return "\n\n".join(out) + "\n"
+
+
+def test_selection_filters_and_spread(tmp_path):
+    from student import select_games as sg
+    txt = synth_pgn(900)
+    kept = {"train": [], "test": []}
+    summ = sg.select_lichess(io.StringIO(txt), train_quota=40, test_quota=10,
+                             sink=lambda k, g: kept[k].append(g), log=lambda *_: None)
+    allg = kept["train"] + kept["test"]
+    assert allg and all(g["src"] == "lichess" for g in allg)
+    ids = {int(g["id"].split("x")[1]) for g in allg}
+    assert all(i % 4 != 3 for i in ids)                         # UltraBullet never
+    assert all(i % 3 != 2 for i in ids)                         # Abandoned never
+    assert any(i % 4 == 0 for i in ids) and any(i % 3 == 1 for i in ids)   # bullet and time losses kept
+    assert all(int(g["date"][-2:]) >= 28 for g in kept["test"]) and all(int(g["date"][-2:]) < 28 for g in kept["train"])
+    assert max(summ["train_per_band"]) <= 40
+    # spread: a band's games come from many different days, not just the first ones
+    days = {int(g["date"][-2:]) for g in kept["train"] if g["band"] == 4}
+    assert len(days) >= 5
+
+
+def test_otb_pick_dedupes_and_prefers_top():
+    from student import select_games as sg
+    txt = synth_pgn(80, seed=3, otb=True)
+    c = sg.otb_candidates(io.StringIO(txt + txt))                # every game twice (relayed twice)
+    assert c and all(g["src"] == "otb" and g["clk"] is None for g in c)
+    ch = sg.pick_otb(c, 30)
+    assert len(ch) == 30 and len({g["m"] for g in ch}) == 30
+    top = sum((g["w"] + g["b"]) / 2 >= 2500 for g in ch)
+    assert top == min(30, sum((g["w"] + g["b"]) / 2 >= 2500 for g in sg.pick_otb(c, 10_000)))
+
+
+def test_run_big_end_to_end_two_workers(tmp_path):
+    """Selection + 2 labelling workers + build + 2 models side by side (CPU, fake teacher), then a rerun that
+    must skip everything already done."""
+    import subprocess
+    pgn = tmp_path / "month.pgn"; pgn.write_text(synth_pgn(1500, seed=5))
+    cmd = [sys.executable, "-m", "student.run_big", "--work", str(tmp_path / "w"), "--scratch", str(tmp_path / "s"),
+           "--gpus", "2", "--lichess-file", str(pgn), "--skip-otb", "--fake-labels", "--train-positions", "20000",
+           "--presets", "toyv2,toyv2b", "--epochs", "1", "--bs", "64", "--log-every", "0", "--workers", "1",
+           "--chunk", "100"]
+    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=1200)
+    res = (tmp_path / "w" / "RESULTS_BIG.txt").read_text()
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:] + res
+    assert "FINISHED" in res and "toyv2 " in res and "toyv2b" in res and "test_sep" in res
+    logs = {p.name: p.read_text() for p in (tmp_path / "w").glob("label_gpu*.log")}
+    assert len(logs) == 2 and all("positions" in t for t in logs.values())      # both workers labelled files
+    r2 = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=600)
+    assert r2.returncode == 0 and "already done" in r2.stdout and "finished earlier" in r2.stdout

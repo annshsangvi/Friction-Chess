@@ -21,7 +21,7 @@ import numpy as np
 MAXL = 256          # padded length of a legal-move list (a position has at most 218 legal moves)
 HIST = 8
 GLOB = 20
-GLOBX = 2           # recipe v2 extras: mover's previous think time (log scale), known flag
+GLOBX = 3           # recipe v2 extras: mover's previous think time (log scale), known flag, source (1 = over-the-board)
 TT_BINS = 63        # think-time classes (same bins as Allie's think-time head)
 OPENING_PLIES = 8   # positions before this ply are not used (opening book)
 
@@ -180,6 +180,7 @@ def game_arrays(game: dict, ply_min: int = OPENING_PLIES):
             rows["boards"].append(hist)
             rows["glob"].append(glob_features(game["w"], game["b"], base, inc, clocks, k, board, white))
             gx, tt = think_features(base, inc, game.get("clk"), k)
+            gx[2] = float(game.get("src") == "otb")
             rows["glob_x"].append(gx)
             rows["tt"].append(tt)
             rows["legal"].append(padded)
