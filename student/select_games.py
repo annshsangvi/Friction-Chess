@@ -22,7 +22,7 @@ Rerunning regenerates exactly the same games (the selection is deterministic) an
 """
 from __future__ import annotations
 
-import argparse, io, json, os, re, sys, time
+import argparse, io, json, logging, os, re, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -62,8 +62,20 @@ def stream_lines(url):
     return io.TextIOWrapper(zstandard.ZstdDecompressor().stream_reader(r.raw), encoding="utf-8", errors="replace")
 
 
+ZERO_CASTLE = re.compile(r"(?<![\d/.\-])0-0(-0)?(?![\d\-/])")
+logging.getLogger("chess.pgn").setLevel(logging.CRITICAL)     # bad games are skipped; no log spam
+
+
+def fix_castling(text):
+    """Some broadcasts write castling with zeros (0-0, 0-0-0); PGN needs letters (O-O). Results stay untouched."""
+    if "0-0" not in text:
+        return text
+    head, sep, moves = text.partition("\n\n")
+    return head + sep + ZERO_CASTLE.sub(lambda m: "O-O-O" if m.group(1) else "O-O", moves)
+
+
 def moves_and_clocks(text, need_clocks=True, min_plies=16, max_plies=400):
-    game = chess.pgn.read_game(io.StringIO(text))
+    game = chess.pgn.read_game(io.StringIO(fix_castling(text)))
     if game is None or game.errors:
         return None
     ucis, clk = [], []
@@ -301,79 +313,156 @@ def file_pieces(path, size=8 << 20):
             yield b
 
 
-class NoRanges(Exception):
-    """The server does not offer byte ranges: fall back to one stream."""
+class Deadline(Exception):
+    """The session's time is up: what was downloaded is cached, the next session continues."""
 
 
-class PartsFile:
-    """Downloads a URL in byte-range parts with several threads, at most `ahead` parts in front of the reader
-    (on disk in `tmp`), and reads them back in order as one file; each part is deleted once read."""
+class CachedDownload:
+    """Polite download of one big file: ONE connection at a time, parts of `part_bytes` fetched in order with byte
+    ranges, HTTP 429/5xx answered by waiting (Retry-After, else 30 s doubling to 15 min), a dropped connection
+    resumed where it stopped. Each finished part is saved to `cache` (a Store on the private HF repo) before it is
+    read, so a later session reads those parts back from Hugging Face and continues downloading where this one
+    stopped. read() returns the file's bytes in order (a file-like object for the zstd reader).
+    (The first fix used 8 parallel range requests: database.lichess.org answered every one with HTTP 429.)"""
 
-    def __init__(self, url, tmp, part_mb=256, threads=8, ahead=16, log=print, part_bytes=None):
-        import requests
-        from concurrent.futures import ThreadPoolExecutor
-        self.url, self.tmp, self.log = url, Path(tmp), log
+    def __init__(self, url, tmp, cache=None, part_bytes=512 << 20, log=print, deadline=None, ahead=2,
+                 user_agent="friction-chess-research/1.0 (one connection)", min_wait=30.0):
+        import queue, threading, requests
+        self.url, self.tmp, self.cache, self.P, self.log = url, Path(tmp), cache, part_bytes, log
+        self.deadline, self.min_wait = deadline, min_wait
         self.tmp.mkdir(parents=True, exist_ok=True)
-        h = requests.head(url, allow_redirects=True, timeout=60)
-        h.raise_for_status()
-        self.url = h.url
-        if h.headers.get("Accept-Ranges", "").lower() != "bytes" or "Content-Length" not in h.headers:
-            raise NoRanges(url)
-        self.size = int(h.headers["Content-Length"])
-        ps = part_bytes or part_mb << 20
-        self.parts = [(a, min(a + ps, self.size) - 1) for a in range(0, self.size, ps)]
-        self.ex = ThreadPoolExecutor(threads)
-        self.fut, self.ahead, self.i, self.cur, self.got, self.t0 = {}, ahead, 0, None, 0, time.time()
-        log(f"downloading {self.size / 1e9:.1f} GB in {len(self.parts)} parts, {threads} at a time")
-        self._fill()
+        self.sess = requests.Session()
+        self.sess.headers["User-Agent"] = user_agent
+        self.size, self.cur, self.done_reading = None, None, False
+        self.q = queue.Queue(maxsize=ahead)
+        self.err = None
+        self.got_net = 0
+        self.t0 = time.time()
+        self.stop_flag = False
+        names = set(cache.remote_names()) if cache is not None else set()
+        self.cached = {n for n in names if n.startswith("part_")}
+        if "size.json" in names:
+            self.size = json.loads(cache.fetch("size.json").read_text())["size"]
+        self.th = threading.Thread(target=self._produce, daemon=True)
+        self.th.start()
 
-    def _get(self, k):
-        import requests
-        a, b = self.parts[k]
-        p = self.tmp / f"part_{k:05d}"
-        for attempt in range(8):
+    # ---------------------------------------------------------------- producer (one background thread)
+    def _sleep(self, s):
+        end = time.time() + s
+        while time.time() < end:
+            if self.stop_flag:
+                raise Deadline()
+            if self.deadline and time.time() > self.deadline:
+                raise Deadline()
+            time.sleep(min(5, max(0, end - time.time())))
+
+    def _get_range(self, a, b, path):
+        """Bytes a..b (b None = to the end, only for the very first request) appended to `path`; resumes."""
+        wait = self.min_wait
+        while True:
+            have = path.stat().st_size if path.exists() else 0
+            if b is not None and have >= b - a + 1:
+                return
+            if self.deadline and time.time() > self.deadline:
+                raise Deadline()
+            end = "" if b is None else str(b)
             try:
-                with requests.get(self.url, headers={"Range": f"bytes={a}-{b}"}, stream=True, timeout=120) as r:
-                    if r.status_code != 206:
-                        raise IOError(f"range request answered {r.status_code}")
-                    with open(p, "wb") as f:
-                        for c in r.iter_content(1 << 20):
-                            f.write(c)
-                if p.stat().st_size == b - a + 1:
-                    return p
-                raise IOError("short part")
-            except Exception as e:
-                self.log(f"  part {k} attempt {attempt + 1} failed ({type(e).__name__}: {e})")
-                time.sleep(min(60, 2 ** attempt))
-        raise IOError(f"part {k} failed 8 times")
+                r = self.sess.get(self.url, headers={"Range": f"bytes={a + have}-{end}"}, stream=True, timeout=(30, 120))
+                if r.status_code in (429, 500, 502, 503, 504):
+                    ra = r.headers.get("Retry-After", "")
+                    s = int(ra) if ra.isdigit() else wait
+                    r.close()
+                    self.log(f"  server busy (HTTP {r.status_code}); waiting {min(s, 900)} s, then the same single request")
+                    self._sleep(min(s, 900))
+                    wait = min(max(wait * 2, self.min_wait), 900)
+                    continue
+                if r.status_code != 206:
+                    raise IOError(f"range request answered {r.status_code}")
+                if self.size is None:
+                    self.size = int(r.headers["Content-Range"].rsplit("/", 1)[1])
+                    if b is None:                      # first request: only learn the size here
+                        r.close()
+                        return
+                with open(path, "ab") as f:
+                    for c in r.iter_content(1 << 20):
+                        f.write(c)
+                        self.got_net += len(c)
+                        if self.stop_flag or (self.deadline and time.time() > self.deadline):
+                            r.close()
+                            raise Deadline()
+                r.close()
+                wait = self.min_wait
+            except Deadline:
+                raise
+            except Exception as e:                       # dropped connection, timeout: wait, then resume
+                self.log(f"  download interrupted ({type(e).__name__}: {e}); resuming in {wait} s")
+                self._sleep(wait)
+                wait = min(wait * 2, 900)
 
-    def _fill(self):
-        for k in range(self.i, min(len(self.parts), self.i + self.ahead)):
-            if k not in self.fut:
-                self.fut[k] = self.ex.submit(self._get, k)
+    def _produce(self):
+        try:
+            if self.size is None:
+                self._get_range(0, None, self.tmp / "probe")
+                (self.tmp / "probe").unlink(missing_ok=True)
+                if self.cache is not None:
+                    p = self.cache.dir / "size.json"
+                    p.write_text(json.dumps({"size": self.size, "url": self.url}))
+                    self.cache.put_file(p, wait=True)
+            n = (self.size + self.P - 1) // self.P
+            self.log(f"file is {self.size / 1e9:.1f} GB = {n} parts; {len(self.cached)} parts already saved on Hugging Face")
+            for k in range(n):
+                name = f"part_{k:05d}"
+                path = self.tmp / name
+                if name in self.cached:
+                    path = self._from_cache(name)
+                else:
+                    a, b = k * self.P, min((k + 1) * self.P, self.size) - 1
+                    part = self.tmp / (name + ".partial")
+                    t = time.time()
+                    self._get_range(a, b, part)
+                    os.replace(part, path)
+                    self.log(f"  part {k + 1}/{n} downloaded from Lichess ({(b - a + 1) / 1e6 / max(time.time() - t, 1e-3):.1f} MB/s)")
+                    if self.cache is not None:
+                        self.cache.put_file(path, wait=True)     # saved before it is read: a stop loses nothing
+                self.q.put(path)
+                if self.stop_flag:
+                    return
+            self.q.put(None)
+        except BaseException as e:
+            self.err = e
+            self.q.put(None)
 
+    def _from_cache(self, name):
+        return self.cache.fetch_to(name, self.tmp / name)
+
+    # ---------------------------------------------------------------- reader
     def read(self, n=-1):
         while True:
             if self.cur is None:
-                if self.i >= len(self.parts):
+                if self.done_reading:
                     return b""
-                p = self.fut.pop(self.i).result()
+                p = self.q.get()
+                if p is None:
+                    self.done_reading = True
+                    if self.err is not None:
+                        raise self.err
+                    return b""
                 self.cur = (open(p, "rb"), p)
-                self.i += 1
-                self._fill()
             data = self.cur[0].read(n if n and n > 0 else 1 << 24)
             if data:
-                self.got += len(data)
                 return data
             self.cur[0].close()
             self.cur[1].unlink()
             self.cur = None
-            if self.i % 8 == 0:
-                dt = time.time() - self.t0
-                self.log(f"  downloaded+read {self.got / 1e9:.1f}/{self.size / 1e9:.1f} GB ({self.got / 1e6 / dt:.0f} MB/s)")
 
     def close(self):
-        self.ex.shutdown(wait=False, cancel_futures=True)
+        self.stop_flag = True
+
+
+def Store_(store, prefix, tmp):
+    from .checkpoint import Store
+    return Store(Path(tmp or store.dir / "_download") / "cache", repo=store.repo, token=store.token, prefix=prefix,
+                 log=store.log)
 
 
 def zst_pieces(fileobj, size=16 << 20):
@@ -462,7 +551,7 @@ def write_one(store, name, games):
 
 
 def run_lichess(store, month, train_positions, test_games, log=print, lines=None, test_from=28, path=None,
-                workers=3, tmp=None):
+                workers=3, tmp=None, deadline=None):
     """Select and save; returns the summary. Skips everything if lichess_done.json exists."""
     if store.has("lichess_done.json"):
         return json.loads(store.fetch("lichess_done.json").read_text())
@@ -485,19 +574,16 @@ def run_lichess(store, month, train_positions, test_games, log=print, lines=None
                 if path is not None:
                     pieces = zst_pieces(open(path, "rb")) if str(path).endswith(".zst") else file_pieces(path)
                 else:
-                    url = LICHESS_URL.format(month=month)
-                    try:
-                        pf = PartsFile(url, Path(tmp or store.dir / "_download"), log=log)
-                        pieces = zst_pieces(pf)
-                    except NoRanges:
-                        import requests
-                        log("server offers no byte ranges: one download stream")
-                        r = requests.get(url, stream=True, timeout=60)
-                        r.raise_for_status()
-                        pieces = zst_pieces(r.raw)
+                    raw = Store_(store, f"big/raw/{month}", tmp) if store.api else None
+                    pf = CachedDownload(LICHESS_URL.format(month=month), Path(tmp or store.dir / "_download"),
+                                        cache=raw, log=log, deadline=deadline)
+                    pieces = zst_pieces(pf)
                 summ = select_lichess_fast(cut_blocks(pieces), per_band_games, test_games // len(BANDS),
                                            test_from=test_from, sink=sink, log=log, workers=workers)
             break
+        except Deadline:
+            log("time is up: every downloaded part is saved on Hugging Face; run the notebook again to continue")
+            raise
         except Exception as e:
             if lines is not None or path is not None or attempt == 3:
                 raise
@@ -510,6 +596,13 @@ def run_lichess(store, month, train_positions, test_games, log=print, lines=None
     summ.update(month=month, chunks=w.i, test_games=len(test))
     write_one(store, "lichess_done.json", [summ])     # one JSON line
     store.wait()
+    if store.api and path is None and lines is None:   # the raw month is not needed any more: free the HF space
+        try:
+            store.api.delete_folder(f"big/raw/{month}", repo_id=store.repo, commit_message="selection done: drop raw month")
+            store.api.super_squash_history(repo_id=store.repo)     # deleted big files still count until squashed
+            log("deleted the cached raw month from Hugging Face")
+        except Exception as e:
+            log(f"could not delete big/raw/{month} ({type(e).__name__}); delete it by hand to free space")
     return summ
 
 
@@ -577,6 +670,7 @@ def main(argv=None):
     ap.add_argument("--slow-path", action="store_true", help="tests: the old one-thread line reader")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) - 1), help="scan processes")
     ap.add_argument("--tmp", help="where download parts wait (default <dir>/_download)")
+    ap.add_argument("--max-hours", type=float, help="stop cleanly after this long (exit 3); the next run continues")
     ap.add_argument("--test-from", type=int, default=28, help="first day of the held-back test days")
     ap.add_argument("--chunk", type=int, default=CHUNK, help="games per chunk file")
     a = ap.parse_args(argv)
@@ -588,8 +682,14 @@ def main(argv=None):
     path = a.lichess_file if a.lichess_file and not a.slow_path else None
     if not a.skip_otb:              # small files, minutes: done first so labelling can start on them early
         run_otb(store, month_range(a.otb_first, a.otb_last), a.otb_test, a.otb_games, log=log)
-    run_lichess(store, a.month, a.train_positions, a.test_games, log=log, lines=lines, test_from=a.test_from,
-                path=path, workers=a.workers, tmp=a.tmp)
+    deadline = time.time() + a.max_hours * 3600 if a.max_hours else None
+    try:
+        run_lichess(store, a.month, a.train_positions, a.test_games, log=log, lines=lines, test_from=a.test_from,
+                    path=path, workers=a.workers, tmp=a.tmp, deadline=deadline)
+    except Deadline:
+        store.wait()
+        log("STOPPED at the time limit; saved. Run again to continue.")
+        sys.exit(3)
     store.wait()
     if store.upload_errors:
         sys.exit(f"{store.upload_errors} uploads failed: run again (finished files are skipped)")

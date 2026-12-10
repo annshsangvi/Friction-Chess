@@ -1,5 +1,5 @@
 """Big run: game selection, compact data (must equal the old format), streaming training, two-worker runner."""
-import io, json, sys
+import io, time, json, sys
 from pathlib import Path
 
 import chess, chess.pgn
@@ -190,31 +190,88 @@ def test_fast_selection_equals_slow(tmp_path):
         assert A and A == B and sa["train_per_band"] == sb["train_per_band"]
 
 
-def test_parts_download_over_http_ranges(tmp_path):
-    """PartsFile + zstd: a local server that answers byte ranges; parts are deleted after reading."""
-    import http.server, threading, zstandard
+def test_cached_download_polite_resumes_and_continues(tmp_path):
+    """One connection; HTTP 429 with Retry-After is waited out; a connection cut mid-part is resumed; parts are
+    saved to the cache; a second 'session' stopped by its deadline is continued by a third that reads the
+    cached parts back and downloads only the rest. Output must be the exact file."""
+    import http.server, threading, shutil, zstandard
     from student import select_games as sg
-    raw = synth_pgn(300, seed=9).encode()
+    raw = synth_pgn(400, seed=9).encode()
     comp = zstandard.ZstdCompressor().compress(raw)
+    state = {"n": 0, "live": 0, "max_live": 0, "ranges": []}
+    lock = threading.Lock()
 
     class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
         def log_message(self, *a):
             pass
 
-        def do_HEAD(self):
-            self.send_response(200); self.send_header("Content-Length", str(len(comp)))
-            self.send_header("Accept-Ranges", "bytes"); self.end_headers()
-
         def do_GET(self):
-            a, b = map(int, self.headers["Range"].split("=")[1].split("-"))
-            body = comp[a:b + 1]
-            self.send_response(206); self.send_header("Content-Length", str(len(body))); self.end_headers()
-            self.wfile.write(body)
+            with lock:
+                state["n"] += 1; state["live"] += 1; state["max_live"] = max(state["max_live"], state["live"])
+                n = state["n"]
+            try:
+                if n % 4 == 2:                                   # every 4th request: rate limited
+                    self.send_response(429); self.send_header("Retry-After", "1")
+                    self.send_header("Content-Length", "0"); self.end_headers(); return
+                a, b = self.headers["Range"].split("=")[1].split("-")
+                a, b = int(a), (int(b) if b else len(comp) - 1)
+                body = comp[a:b + 1]
+                state["ranges"].append((a, b))
+                self.send_response(206); self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Range", f"bytes {a}-{b}/{len(comp)}"); self.end_headers()
+                if n % 5 == 3 and len(body) > 100:              # cut the connection halfway
+                    self.wfile.write(body[:len(body) // 2]); self.wfile.flush()
+                    self.close_connection = True
+                    return
+                self.wfile.write(body)
+            finally:
+                with lock:
+                    state["live"] -= 1
 
+    class FakeCache:
+        def __init__(self, d):
+            self.dir = Path(d); self.dir.mkdir(); self.api = True
+        def remote_names(self):
+            return [f.name for f in self.dir.iterdir()]
+        def put_file(self, p, wait=False):
+            if Path(p).parent != self.dir:
+                shutil.copy(p, self.dir / Path(p).name)
+        def fetch(self, name):
+            return self.dir / name
+        def fetch_to(self, name, dst):
+            shutil.copy(self.dir / name, dst); return dst
+
+    from pathlib import Path
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    pf = sg.PartsFile(f"http://127.0.0.1:{srv.server_port}/m.pgn.zst", tmp_path / "parts", threads=3, ahead=4,
-                      log=lambda *_: None, part_bytes=4096)
-    out = b"".join(sg.zst_pieces(pf, 5000))
-    pf.close(); srv.shutdown()
-    assert out == raw and len(pf.parts) > 4 and not list((tmp_path / "parts").iterdir())
+    url = f"http://127.0.0.1:{srv.server_port}/m.pgn.zst"
+    cache = FakeCache(tmp_path / "cache")
+    try:
+        # session A: stops by deadline after some parts
+        dl = sg.CachedDownload(url, tmp_path / "a", cache=cache, part_bytes=2048, log=lambda *_: None,
+                               deadline=time.time() + 4, min_wait=0.2)
+        got = b""
+        try:
+            while True:
+                b = dl.read(1000)
+                if not b:
+                    break
+                got += b
+                time.sleep(0.05)
+        except sg.Deadline:
+            pass
+        dl.close()
+        saved = len([n for n in cache.remote_names() if n.startswith("part_")])
+        assert 0 < saved
+        n_before = state["n"]
+        # session B: reads cached parts back, downloads only the rest
+        dl = sg.CachedDownload(url, tmp_path / "b", cache=cache, part_bytes=2048, log=lambda *_: None, min_wait=0.2)
+        out = b"".join(sg.zst_pieces(dl, 5000))
+        assert out == raw
+        n_parts = (len(comp) + 2047) // 2048
+        assert len([n for n in cache.remote_names() if n.startswith("part_")]) == n_parts
+        assert state["max_live"] == 1                            # never more than one connection
+        assert state["n"] - n_before < 3 * (n_parts - saved) + 3    # did not re-download the saved parts
+    finally:
+        srv.shutdown()

@@ -132,6 +132,18 @@ class Store:
         return dst
 
 
+def _fetch_to(self, name, dst):
+    """Download `name` straight to the path `dst` (no second copy in the HF cache: for big files)."""
+    from huggingface_hub import hf_hub_download
+    dst = Path(dst)
+    p = hf_hub_download(self.repo, self._remote(name), token=self.token, local_dir=str(dst.parent / "_hf"))
+    os.replace(p, dst)
+    return dst
+
+
+Store.fetch_to = _fetch_to
+
+
 class TimeGuard:
     """stop() is True once `hours` have passed since start (default 7 h: well inside Kaggle's GPU session limit)."""
 
