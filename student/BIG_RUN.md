@@ -30,5 +30,23 @@ Session 1 of the first launch (9 Dec) spent all 7 GPU hours in labelling with bo
    build, and train side by side.
 3. When it ends, open Output > `RESULTS_BIG.txt`. If it says **STOPPED**, Save & Run All again.
 
+## Run on Modal (one L4, when the Kaggle queue is stuck)
+`student/modal_big_run.py` runs the same `run_big.py` on one Modal L4 (24 GB, native bf16, ~3x a T4 at fp32 training),
+with the same HF saves, so Modal and Kaggle sessions can continue each other's work. Both models train one after the
+other on the one GPU. Cost ~$1.12/h (GPU + 4 cores + 24 GiB), so the $30 monthly Starter credit is ~26 h.
+
+Once, on the Mac:
+    python3 -m pip install --user modal && python3 -m modal setup     # browser login
+    python3 -m modal secret create huggingface HF_TOKEN=hf_...        # Hugging Face WRITE token
+Modal needs a card on file for the $30 credit: in Settings > Usage & Billing set the **spend limit to $0** so nothing
+beyond the credit can be charged (Modal stops work that would cost money).
+
+Run (keeps going with the laptop closed):
+    cd ~/friction_student && git fetch origin claude/project-thread-m8z6ds && git checkout -B modalrun FETCH_HEAD
+    python3 -m modal run --detach student/modal_big_run.py            # both models, stops itself after 20 h
+    python3 -m modal run student/modal_big_run.py --results           # later: print RESULTS_BIG.txt from HF
+Progress: modal.com > Apps > friction-big-run > Logs. Logs are also copied to HF `big/logs/` at the end.
+If the result says STOPPED, run the same command again. Modal may preempt a GPU job: it restarts it and it resumes from HF.
+
 ## Local check (no GPU)
     python -m pytest -q student/tests       # includes a full CPU run: selection, 2 labelling workers, build, 2 models side by side, rerun
