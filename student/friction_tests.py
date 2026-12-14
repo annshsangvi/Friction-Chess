@@ -18,7 +18,7 @@ Player games and results stay in results/ (git-ignored).
 """
 from __future__ import annotations
 
-import argparse, hashlib, html, json, math, random, statistics, sys, time
+import argparse, hashlib, html, itertools, json, math, random, statistics, sys, time
 from datetime import date
 from pathlib import Path
 
@@ -149,10 +149,13 @@ def student_for(path, g, k, offset):
 
 
 # ---------------------------------------------------------------- which friction engine
-def make_engine(a):
-    """(engine class, settings) for --engine-version: v2 looks one opponent reply ahead,
-    v4 searches lines two opponent decisions deep."""
-    if getattr(a, "engine_version", "v2") == "v4":
+def versions(a):
+    return [v.strip() for v in str(getattr(a, "engine_version", "v2")).split(",") if v.strip()]
+
+
+def make_engine(a, version=None):
+    """(engine class, settings): v2 looks one opponent reply ahead, v4 searches lines two opponent decisions deep."""
+    if (version or versions(a)[0]) == "v4":
         from friction_v4 import LineSearchEngine, SettingsV4
         return LineSearchEngine, SettingsV4(root_depth=a.root_depth, reply_depth=a.reply_depth,
                                             inner_depth=a.inner_depth)
@@ -161,46 +164,84 @@ def make_engine(a):
 
 
 # ---------------------------------------------------------------- test 1: replay
+def replay_dir(a, v):
+    """One folder per engine version; a single-version run keeps the old name 'replay'."""
+    return Path(a.out) / ("replay" if len(versions(a)) == 1 else f"replay_{v}")
+
+
+def worth_testing(ev, board, real, depth):
+    """Cheap Stockfish check that skips positions which can never land in a compared group:
+    the real move was clearly unsound (more than 150 cp worse than best), or only one move was sound
+    (then the friction pick must be Stockfish's best). Loose limits, so nothing comparable is lost."""
+    lines = ev.analyse(board, 4, depth)
+    if len(lines) < 2:
+        return False
+    best = lines[0].cp
+    by = {l.move: l.cp for l in lines}
+    if real in by:
+        real_cp = by[real]
+    else:
+        b = board.copy(); b.push(real)
+        real_cp = -ev.value(b, max(1, depth - 1))
+    return best - real_cp <= 150 and best - lines[1].cp <= 100
+
+
 def run_replay(a):
     from sf_eval import Evaluator
-    out = Path(a.out) / "replay"
-    out.mkdir(parents=True, exist_ok=True)
-    rows_file = out / "positions.jsonl"
-    done = {}
-    if rows_file.exists():
-        for l in rows_file.read_text().splitlines():
-            r = json.loads(l); done[(r["player"], r["game"], r["ply"])] = r
-    Engine, settings = make_engine(a)
-    (Path(a.out) / "engine.txt").write_text(a.engine_version)
+    vs = versions(a)
+    files, done = {}, {v: {} for v in vs}
+    for v in vs:
+        d = replay_dir(a, v); d.mkdir(parents=True, exist_ok=True)
+        (d / "engine.txt").write_text(v)
+        files[v] = d / "positions.jsonl"
+        if files[v].exists():
+            for l in files[v].read_text().splitlines():
+                r = json.loads(l); done[v][(r["player"], r["game"], r["ply"])] = r
+    skip_file = Path(a.out) / "skipped_positions.txt"           # positions the cheap check ruled out (kept for resume)
+    skipped = set(skip_file.read_text().splitlines()) if skip_file.exists() else set()
+    engines = {v: make_engine(a, v) for v in vs}
     t0 = time.time()
-    with Evaluator(a.engine, a.threads, 512) as ev, open(rows_file, "a") as fout:
+    with Evaluator(a.engine, a.threads, 512) as ev, open(skip_file, "a") as fskip:
+        fouts = {v: open(files[v], "a") for v in vs}
+        per = []
         for pgn, player in zip(a.pgn, a.player):
             games = load_games(pgn, player, a.since or None)
-            print(f"\n== {player}: {len(games)} games since {a.since or 'the start'}", flush=True)
-            if len(games) < 10:
-                print("   (few recent games: add --since '' to use all of them; the model never trained on this player)")
+            print(f"== {player}: {len(games)} games since {a.since or 'the start'}", flush=True)
             rng = random.Random(a.seed)
-            cand = [(g, k) for g in games for k in range(a.min_ply, min(a.max_ply, len(g["moves"]) - 1))
+            cand = [(player, g, k) for g in games for k in range(a.min_ply, min(a.max_ply, len(g["moves"]) - 1))
                     if (k % 2 == 0) == (g["color"] == chess.BLACK)]
             rng.shuffle(cand)
-            cand = cand[: a.positions]
-            for i, (g, k) in enumerate(cand):
+            per.append(cand[: a.positions])
+        # take turns between players, so a run stopped early still covers everyone evenly
+        cand = [x for tup in itertools.zip_longest(*per) for x in tup if x is not None]
+        if True:
+            for i, (player, g, k) in enumerate(cand):
+                if a.max_hours and time.time() - t0 > a.max_hours * 3600:
+                    print(f"\nStopped after {a.max_hours} hours (progress is saved; run the same command again to continue).")
+                    break
                 key = (player, g["id"], k)
-                if key in done:
+                skey = f"{player}|{g['id']}|{k}"
+                todo = [v for v in vs if key not in done[v]]
+                if not todo or skey in skipped:
                     continue
                 board = chess.Board()
                 for m in g["moves"][:k]:
                     board.push(m)
-                pol = student_for(a.student, g, k, a.offset)
-                d = Engine(ev, pol, settings).choose(board)
                 real = g["moves"][k]
-                cands = {c.uci: c for c in d.candidates}
-                rc = cands.get(real.uci())
+                if a.filter_depth and not worth_testing(ev, board, real, a.filter_depth):
+                    skipped.add(skey); fskip.write(skey + "\n"); fskip.flush()
+                    continue
                 after = board.copy(); after.push(real)
                 reply = g["moves"][k + 1]
                 q = judge_move(ev, after, reply, a.judge_depth)
                 ours = judge_move(ev, board, real, a.judge_depth)
-                r = dict(player=player, game=g["id"], date=g["date"], ply=k, tc=g["tc"], move_no=k // 2 + 1,
+                for v in todo:
+                  Engine, settings = engines[v]
+                  pol = student_for(a.student, g, k, a.offset)
+                  d = Engine(ev, pol, settings).choose(board)
+                  cands = {c.uci: c for c in d.candidates}
+                  rc = cands.get(real.uci())
+                  r = dict(player=player, game=g["id"], date=g["date"], ply=k, tc=g["tc"], move_no=k // 2 + 1,
                          side="White" if board.turn == chess.WHITE else "Black",
                          real=board.san(real), friction=d.san, stockfish=d.best_san,
                          real_quality=ours, player_reply=after.san(reply), reply=q,
@@ -210,14 +251,19 @@ def run_replay(a):
                                 "same" if d.san == d.best_san and real == d.move else "other"),
                          forecast=None if rc is None else round(100 * rc.blunder_prob, 1),
                          forecast_gain=None if rc is None else round(100 * rc.gain, 1),
-                         real_sound=None if rc is None else rc.sound)
-                fout.write(json.dumps(r) + "\n"); fout.flush()
-                done[key] = r
-                print(f"  {i + 1}/{len(cand)} move {r['move_no']}: played {r['real']:<7} friction {r['friction']:<7} "
-                      f"Stockfish {r['stockfish']:<7} -> {player} answered {r['player_reply']:<7} {q['level']:<10} "
-                      f"(lost {q['lost']:.0f}% win chance)  [{time.time() - t0:.0f}s]", flush=True)
-    rows = [r for r in done.values() if r["player"] in a.player]
-    write_replay_report(rows, out)
+                         real_sound=None if rc is None else rc.sound, engine=v)
+                  fouts[v].write(json.dumps(r) + "\n"); fouts[v].flush()
+                  done[v][key] = r
+                  print(f"  {i + 1}/{len(cand)} {v} move {r['move_no']}: played {r['real']:<7} friction {r['friction']:<7} "
+                        f"Stockfish {r['stockfish']:<7} -> {player} answered {r['player_reply']:<7} {q['level']:<10} "
+                        f"(lost {q['lost']:.0f}% win chance)  [{time.time() - t0:.0f}s]", flush=True)
+        for f in fouts.values():
+            f.close()
+    for v in vs:
+        write_replay_report([r for r in done[v].values() if r["player"] in a.player], replay_dir(a, v))
+    if len(vs) > 1:
+        write_compare_report({v: [r for r in done[v].values() if r["player"] in a.player] for v in vs},
+                             Path(a.out) / "replay_compare")
 
 
 _TC = {}
@@ -254,6 +300,8 @@ def replay_summary(rows):
         return rate(f) - rate(st) if f and st else None
     s["difference"] = dict(value=None if not (s["friction"]["n"] and s["stockfish"]["n"]) else
                            round(s["friction"]["mistake"] - s["stockfish"]["mistake"], 1), ci=boot_ci(by_game(both), diff))
+    s["matched"] = dict(value=matched_diff(both), ci=boot_ci(by_game(both), matched_diff))
+    s["needed"] = needed_per_group(both)
     fc = [r for r in rows if r["forecast"] is not None]
     bands = []
     for lo, hi, name in ((0, 5, "low (under 5%)"), (5, 15, "medium (5-15%)"), (15, 101, "high (15% or more)")):
@@ -265,6 +313,79 @@ def replay_summary(rows):
                           ci=boot_ci(by_game(rs), lambda x: rate(x, "big_error"))))
     s["forecast_bands"] = bands
     return s
+
+
+def stratum(r):
+    """Like-for-like bucket: game speed, stage of the game and how good the position was for the mover."""
+    wp = (r.get("real_quality") or {}).get("before", 50)
+    return (speed_of(r), "opening" if r["ply"] < 30 else "middlegame" if r["ply"] < 60 else "late",
+            "losing" if wp < 35 else "winning" if wp > 65 else "balanced")
+
+
+def matched_diff(rows):
+    """Friction minus Stockfish mistake rate, compared only inside buckets of similar positions, then averaged
+    (buckets with both kinds weigh by how many positions they hold). Removes differences that only come from
+    friction-style moves being played in other kinds of positions (faster games, later, worse evals...)."""
+    cells = {}
+    for r in rows:
+        cells.setdefault(stratum(r), {"friction": [], "stockfish": []})[r["group"]].append(r)
+    num = den = 0.0
+    for c in cells.values():
+        f, st = c["friction"], c["stockfish"]
+        if f and st:
+            w = len(f) * len(st) / (len(f) + len(st))
+            num += w * (rate(f) - rate(st)); den += w
+    return round(num / den, 1) if den else None
+
+
+def needed_per_group(rows, half_width=5.0):
+    """Positions per group for a 95% range of about +/- half_width points on the difference (normal approximation,
+    +20% because positions from one game are related)."""
+    p = (rate(rows) or 25.0) / 100
+    return int(math.ceil(1.2 * 2 * 1.96 ** 2 * p * (1 - p) / (half_width / 100) ** 2))
+
+
+def write_compare_report(by_version, out):
+    """v2 vs v4 on the same positions: which engine's friction picks drew more of the players' mistakes."""
+    out.mkdir(parents=True, exist_ok=True)
+    vs = list(by_version)
+    sums = {v: replay_summary(rows) for v, rows in by_version.items()}
+    head = ["Engine", "Friction-style positions", "Mistake rate after friction-style moves",
+            "Stockfish-style positions", "Mistake rate after Stockfish's moves", "Difference", "Like-for-like difference"]
+    rr = []
+    for v in vs:
+        f, st, dd, m = sums[v]["friction"], sums[v]["stockfish"], sums[v]["difference"], sums[v]["matched"]
+        rr.append([v, f["n"], fmt(f["mistake"]), st["n"], fmt(st["mistake"]),
+                   ("n/a" if dd["value"] is None else f"{dd['value']:+.1f}") + fci(dd["ci"], " points"),
+                   ("n/a" if m["value"] is None else f"{m['value']:+.1f}") + fci(m["ci"], " points")])
+    verdict = "Not enough positions yet."
+    if len(vs) == 2:
+        a_, b_ = vs
+        keys = {(r["player"], r["game"], r["ply"]) for v in vs for r in by_version[v]}
+        games = {}
+        for v in vs:
+            for r in by_version[v]:
+                games.setdefault(r["game"], {x: [] for x in vs})[v].append(r)
+
+        def dd(groups):
+            rows = {x: [r for gg in groups for r in gg[x] if r["group"] in ("friction", "stockfish")] for x in vs}
+            va, vb = matched_diff(rows[b_]), matched_diff(rows[a_])
+            return None if va is None or vb is None else va - vb
+        val = dd(list(games.values()))
+        ci = boot_ci({g: [x] for g, x in games.items()}, dd)
+        if val is not None:
+            verdict = (f"On the same {len(keys)} positions, {b_}'s friction picks drew {val:+.1f} points more player mistakes "
+                       f"(like-for-like) than {a_}'s{fci(ci, ' points')}. ")
+            verdict += (f"That range is above 0: {b_} really does cause more mistakes." if ci and ci[0] > 0 else
+                        f"That range is below 0: {a_} causes more mistakes." if ci and ci[1] < 0 else
+                        "That range includes 0: with this many positions the two engines cannot be told apart yet."
+                        if ci else "Too few positions for a range yet.")
+    note = ("Both engines were run on exactly the same positions from the players' real games. For each engine, the "
+            "'difference' is how much more often the player went wrong after that engine's friction-style move than "
+            "after Stockfish's best. The better engine is the one with the bigger difference.")
+    parts = [(f"<p class='big'>{html.escape(verdict)}</p><p>{html.escape(note)}</p>", verdict + "\n\n" + note + "\n"),
+             ("<h2>Side by side</h2>" + table(head, rr), "## Side by side\n\n" + md_table(head, rr))]
+    write(out, "Replay test: v2 vs v4 friction engine on the same positions", parts)
 
 
 # ---------------------------------------------------------------- test 2: stand-in match
@@ -346,18 +467,25 @@ def play_game(arm, g, a, ev, allie, settings, Engine):
 def run_match(a):
     from sf_eval import Evaluator
     from .engine_compare import AlliePolicy
-    out = Path(a.out) / "match"
-    out.mkdir(parents=True, exist_ok=True)
-    f = out / "games.jsonl"
-    done = {}
-    if f.exists():
-        for l in f.read_text().splitlines():
-            r = json.loads(l); done[(r["player"], r["idx"], r["arm"])] = r
-    Engine, settings = make_engine(a)
-    (Path(a.out) / "engine.txt").write_text(a.engine_version)
+    vs = versions(a)
+    outs = {v: Path(a.out) / ("match" if len(vs) == 1 else f"match_{v}") for v in vs}
+    done = {v: {} for v in vs}
+    for v, o in outs.items():
+        o.mkdir(parents=True, exist_ok=True)
+        (o / "engine.txt").write_text(v)
+        if (o / "games.jsonl").exists():
+            for l in (o / "games.jsonl").read_text().splitlines():
+                r = json.loads(l); done[v][(r["player"], r["idx"], r["arm"])] = r
+    engines = {v: make_engine(a, v) for v in vs}
     allie = AlliePolicy(a.allie_repo, a.threads) if not a.fake_bot else FakeBot()
     t0 = time.time()
-    with Evaluator(a.engine, a.threads, 512) as ev, open(f, "a") as fout:
+
+    def save(v, r):
+        with open(outs[v] / "games.jsonl", "a") as fout:
+            fout.write(json.dumps(r) + "\n")
+        done[v][(r["player"], r["idx"], r["arm"])] = r
+
+    with Evaluator(a.engine, a.threads, 512) as ev:
         for pgn, player in zip(a.pgn, a.player):
             games = load_games(pgn, player)
             rng = random.Random(a.seed)
@@ -369,21 +497,31 @@ def run_match(a):
                     seen.add(key); picked.append(g)
                 if len(picked) >= a.openings:
                     break
-            print(f"\n== {player}: {len(picked)} openings from their games, 2 games each", flush=True)
+            print(f"\n== {player}: {len(picked)} openings from their games, {1 + len(vs)} games each", flush=True)
             for i, g in enumerate(picked):
-                for arm in ("friction", "stockfish"):
-                    if (player, i, arm) in done:
+                if a.max_hours and time.time() - t0 > a.max_hours * 3600:
+                    print(f"\nStopped after {a.max_hours} hours (progress is saved; run the same command again to continue).")
+                    break
+                # plain Stockfish is the same for every engine version: play it once and share it
+                todo = [(v, "stockfish") for v in vs] + [(v, "friction") for v in vs]
+                for v, arm in todo:
+                    if (player, i, arm) in done[v]:
                         continue
+                    if arm == "stockfish":
+                        have = [done[x][(player, i, arm)] for x in vs if (player, i, arm) in done[x]]
+                        if have:
+                            save(v, have[0]); continue
                     allie.cache = {}
+                    Engine, settings = engines[v]
                     r = play_game(arm, g, a, ev, allie, settings, Engine)
                     r.update(player=player, idx=i)
-                    fout.write(json.dumps(r) + "\n"); fout.flush()
-                    done[(player, i, arm)] = r
-                    print(f"  opening {i + 1}/{len(picked)} {arm:<9}: engine scored {r['score']:.2f}, bot made "
+                    save(v, r)
+                    label = "stockfish" if arm == "stockfish" else f"friction {v}"
+                    print(f"  opening {i + 1}/{len(picked)} {label:<12}: engine scored {r['score']:.2f}, bot made "
                           f"{r['bot_mistakes']} mistakes + {r['bot_blunders']} blunders, bot accuracy {r['bot_accuracy']}% "
                           f"[{time.time() - t0:.0f}s]", flush=True)
-    rows = [r for r in done.values() if r["player"] in a.player]
-    write_match_report(rows, out)
+    for v in vs:
+        write_match_report([r for r in done[v].values() if r["player"] in a.player], outs[v])
 
 
 class FakeBot:
@@ -471,7 +609,7 @@ def lv(q):
 
 
 def write(out, title, parts):
-    ver = out.parent / "engine.txt"
+    ver = out / "engine.txt" if (out / "engine.txt").exists() else out.parent / "engine.txt"
     if ver.exists():
         title += f" (friction engine {ver.read_text().strip()})"
     body = "".join(p[0] for p in parts)
@@ -497,6 +635,12 @@ def write_replay_report(rows, out):
                     if dd["ci"] else "Too few positions for a range yet.")
     else:
         verdict = "Not enough positions where the real move matched exactly one of the two picks yet."
+    m = s["matched"]
+    if m["value"] is not None:
+        verdict += (f" Like-for-like (only comparing positions of the same game speed, stage of the game and evaluation): "
+                    f"{m['value']:+.1f} points{fci(m['ci'], ' points')}.")
+    verdict += (f" For a 95% range of about plus or minus 5 points, each group needs about {s['needed']} positions; "
+                f"there are {f['n']} and {st['n']}.")
     small = min(f["n"], st["n"])
     if small < 30:
         verdict += (f" Note: only {f['n']} and {st['n']} positions are in the two compared groups; under about 30 each, "
@@ -648,8 +792,11 @@ def main(argv=None):
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--root-depth", type=int, default=16)
     ap.add_argument("--reply-depth", type=int, default=12)
-    ap.add_argument("--engine-version", choices=["v2", "v4"], default="v2",
-                    help="v2 = one opponent reply ahead; v4 = line search, two opponent decisions deep")
+    ap.add_argument("--engine-version", default="v2",
+                    help="v2 = one opponent reply ahead; v4 = line search, two decisions deep; 'v2,v4' = both on the same positions/openings")
+    ap.add_argument("--max-hours", type=float, default=0, help="stop cleanly after this many hours (0 = no limit)")
+    ap.add_argument("--filter-depth", type=int, default=0,
+                    help="replay: cheap Stockfish depth to skip positions that can never be compared (0 = off)")
     ap.add_argument("--inner-depth", type=int, default=12, help="v4: Stockfish depth inside the lines")
     ap.add_argument("--judge-depth", type=int, default=14, help="Stockfish depth used to grade moves")
     ap.add_argument("--offset", type=int, default=0, help="rating offset added for the models (e.g. Chess.com -> Lichess)")
@@ -672,10 +819,15 @@ def main(argv=None):
     elif a.test == "match":
         run_match(a)
     else:
+        reps = {}
         for t, fn, name in (("replay", write_replay_report, "positions.jsonl"), ("match", write_match_report, "games.jsonl")):
-            p = Path(a.out) / t / name
-            if p.exists():
-                fn([json.loads(l) for l in p.read_text().splitlines()], p.parent)
+            for p in sorted(Path(a.out).glob(f"{t}*/{name}")):
+                rows = [json.loads(l) for l in p.read_text().splitlines()]
+                fn(rows, p.parent)
+                if t == "replay" and p.parent.name.startswith("replay_"):
+                    reps[p.parent.name[len("replay_"):]] = rows
+        if len(reps) > 1:
+            write_compare_report(reps, Path(a.out) / "replay_compare")
 
 
 if __name__ == "__main__":
