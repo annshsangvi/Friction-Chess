@@ -32,3 +32,11 @@ Session 1 of the first launch (9 Dec) spent all 7 GPU hours in labelling with bo
 
 ## Local check (no GPU)
     python -m pytest -q student/tests       # includes a full CPU run: selection, 2 labelling workers, build, 2 models side by side, rerun
+
+## Result and the shipped model (14 Dec 2026)
+s6v2 shipped: 58.64% top-1 on the recipe v2 test (Allie 60.90%), 54.08% over-the-board (Allie 55.95%), 0.19 ms/position.
+m23v2 was +0.68 only (59.32%) at 2.5x the cost: not used. The model is `train_big_s6v2/student_big_s6v2.pt` in the HF repo.
+
+Use it (Mac): `bash student/run_engine_mac.sh --opp-elo 1800 --my-elo 1700 --tc 180+2 --moves "e4 e5 Nf3 Nc6" --opp-clock 170 --my-clock 175`
+(first run downloads the model to `models/`). In code: `student.policy.StudentPolicy` is a drop-in opponent model for
+`v2/friction_v2.FrictionEngine` (and `--model student` is now the CLI default).

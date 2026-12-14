@@ -21,6 +21,8 @@ All win probabilities are from OUR point of view (the side to move at the root).
 from __future__ import annotations
 
 import argparse
+import sys
+from pathlib import Path
 import json
 import time
 from dataclasses import dataclass, field, asdict
@@ -182,7 +184,14 @@ def build_opponent(args, evaluator):
 
     games = load_player_games(args.pgn, args.player) if args.pgn else None
     train = games.split(args.test_fraction)[0] if games else None
-    if args.model == "maia2":
+    if args.model == "student":
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # repo root: the student package
+        from student.policy import DEFAULT_MODEL, StudentPolicy
+        elo = args.opp_elo or (games.median_elo if games else 1500)
+        base = StudentPolicy(args.student or DEFAULT_MODEL, opp_elo=elo, my_elo=args.my_elo or elo, tc=args.tc,
+                             src=args.src, device="cpu" if args.device == "auto" else args.device,
+                             temperature=args.temperature)
+    elif args.model == "maia2":
         elo = args.opp_elo or (games.median_elo if games else 1500)
         base = Maia2Policy(elo_self=elo, elo_oppo=args.my_elo or elo, model_type=args.maia_type,
                            device=args.device, checkpoint=args.checkpoint)
@@ -195,9 +204,14 @@ def build_opponent(args, evaluator):
 
 
 def add_common_args(ap: argparse.ArgumentParser) -> None:
-    ap.add_argument("--player", required=True, help="opponent's username as in the PGN")
+    ap.add_argument("--player", default="opponent", help="opponent's username as in the PGN")
     ap.add_argument("--pgn", help="opponent's combined PGN (for book, rating, test split)")
-    ap.add_argument("--model", choices=["maia2", "sfsoftmax"], default="maia2")
+    ap.add_argument("--model", choices=["student", "maia2", "sfsoftmax"], default="student",
+                    help="opponent model: student = our model trained from Allie (default), maia2, sfsoftmax")
+    ap.add_argument("--student", help="student model file (default models/student_big_s6v2.pt)")
+    ap.add_argument("--tc", help="time control of the game, e.g. 180+2 (student: enables the clock inputs)")
+    ap.add_argument("--src", choices=["online", "otb"], default="online", help="online game or over-the-board")
+    ap.add_argument("--temperature", type=float, default=1.0, help="student: >1 flatter, <1 sharper")
     ap.add_argument("--maia-type", choices=["blitz", "rapid"], default="blitz")
     ap.add_argument("--checkpoint", help="fine-tuned Maia-2 checkpoint from finetune_maia2.py")
     ap.add_argument("--device", default="auto", help="auto | mps | cuda | cpu")
@@ -220,12 +234,27 @@ def main() -> None:
     from sf_eval import Evaluator
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--fen", default=chess.STARTING_FEN)
+    ap.add_argument("--moves", help="the game so far from the start, UCI or SAN, space separated (better than --fen: "
+                                    "the student uses the last 8 positions)")
+    ap.add_argument("--my-clock", type=float, help="your clock in seconds now")
+    ap.add_argument("--opp-clock", type=float, help="the opponent's clock in seconds now")
+    ap.add_argument("--opp-last-think", type=float, help="seconds the opponent spent on their last move")
     ap.add_argument("--json", action="store_true")
     add_common_args(ap)
     args = ap.parse_args()
     with Evaluator(args.engine, args.threads, args.hash) as ev:
-        eng = FrictionEngine(ev, build_opponent(args, ev), settings_from_args(args))
-        d = eng.choose(chess.Board(args.fen))
+        board = chess.Board(args.fen)
+        for tok in (args.moves or "").split():
+            try:
+                board.push_uci(tok)
+            except ValueError:
+                board.push_san(tok)
+        opp = build_opponent(args, ev)
+        base = getattr(opp, "base", opp)
+        if hasattr(base, "set_clocks"):
+            base.set_clocks(args.opp_clock, args.my_clock, args.opp_last_think)
+        eng = FrictionEngine(ev, opp, settings_from_args(args))
+        d = eng.choose(board)
     if args.json:
         print(json.dumps(d.to_dict(), indent=2)); return
     print(f"Chosen: {d.san}   (Stockfish best: {d.best_san})   {d.seconds:.1f}s, {d.engine_calls} engine calls")
