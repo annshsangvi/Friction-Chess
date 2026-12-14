@@ -56,13 +56,13 @@ class StudentPolicy:
         self.src = 1.0 if src == "otb" else 0.0
         self.temperature = temperature
         self.opp_clock = self.my_clock = self.opp_last_think = None
-        self._cache = {}
+        self._cache, self._wdl = {}, {}
         self.calls = 0
 
     def set_clocks(self, opp_clock=None, my_clock=None, opp_last_think=None):
         """Seconds left for each side at the current position, and the opponent's think time on their last move."""
         self.opp_clock, self.my_clock, self.opp_last_think = opp_clock, my_clock, opp_last_think
-        self._cache.clear()
+        self._cache.clear(); self._wdl.clear()
 
     # ---------------------------------------------------------------- inputs
     def _inputs(self, board: chess.Board):
@@ -100,10 +100,11 @@ class StudentPolicy:
             with torch.no_grad():
                 if self.v2:
                     gx = torch.from_numpy(np.stack([i[2] for i in ins])).to(self.dev)
-                    pol = self.net(hist, glob, gx)[0]
+                    out = self.net(hist, glob, gx)
                 else:
-                    pol = self.net(hist, glob)[0]
-            pol = pol.float().cpu()
+                    out = self.net(hist, glob)
+            pol = out[0].float().cpu()
+            wdl = torch.softmax(out[1].float(), 1).cpu().numpy()
             self.calls += len(todo)
             for r, (key, b) in enumerate(todo):
                 legal = list(b.legal_moves)
@@ -111,4 +112,13 @@ class StudentPolicy:
                 idx = [MOVE_IDX[m.uci() if white else mirror_uci(m.uci())] for m in legal]
                 p = torch.softmax(pol[r, idx] / self.temperature, 0).tolist()
                 self._cache[key] = dict(zip(legal, p))
+                self._wdl[key] = tuple(float(x) for x in wdl[r])
         return [self._cache.get(key, {}) for key in keys]
+
+    def wdl(self, board: chess.Board):
+        """(win, draw, loss) for the side to move, as people of these ratings would score from here (Allie's view,
+        distilled). None when the game is over."""
+        key = (board.fen(), tuple(m.uci() for m in board.move_stack[-HIST:]))
+        if key not in self._wdl:
+            self.predict_many([board])
+        return self._wdl.get(key)

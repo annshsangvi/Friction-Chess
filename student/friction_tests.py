@@ -28,6 +28,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "v2"))
+sys.path.insert(0, str(ROOT / "v4"))
 
 from .encode import parse_tc  # noqa: E402
 
@@ -129,7 +130,7 @@ def get_policy(path, opp_elo, my_elo, tc):
     pol = _POL[path]
     pol.opp_elo, pol.my_elo = opp_elo, my_elo
     pol.base, pol.inc = parse_tc(tc)
-    pol._cache.clear()
+    pol._cache.clear(); pol._wdl.clear()
     return pol
 
 
@@ -147,9 +148,20 @@ def student_for(path, g, k, offset):
     return pol
 
 
+# ---------------------------------------------------------------- which friction engine
+def make_engine(a):
+    """(engine class, settings) for --engine-version: v2 looks one opponent reply ahead,
+    v4 searches lines two opponent decisions deep."""
+    if getattr(a, "engine_version", "v2") == "v4":
+        from friction_v4 import LineSearchEngine, SettingsV4
+        return LineSearchEngine, SettingsV4(root_depth=a.root_depth, reply_depth=a.reply_depth,
+                                            inner_depth=a.inner_depth)
+    from friction_v2 import FrictionEngine, Settings
+    return FrictionEngine, Settings(root_depth=a.root_depth, reply_depth=a.reply_depth)
+
+
 # ---------------------------------------------------------------- test 1: replay
 def run_replay(a):
-    from friction_v2 import FrictionEngine, Settings
     from sf_eval import Evaluator
     out = Path(a.out) / "replay"
     out.mkdir(parents=True, exist_ok=True)
@@ -158,7 +170,8 @@ def run_replay(a):
     if rows_file.exists():
         for l in rows_file.read_text().splitlines():
             r = json.loads(l); done[(r["player"], r["game"], r["ply"])] = r
-    settings = Settings(root_depth=a.root_depth, reply_depth=a.reply_depth)
+    Engine, settings = make_engine(a)
+    (Path(a.out) / "engine.txt").write_text(a.engine_version)
     t0 = time.time()
     with Evaluator(a.engine, a.threads, 512) as ev, open(rows_file, "a") as fout:
         for pgn, player in zip(a.pgn, a.player):
@@ -179,7 +192,7 @@ def run_replay(a):
                 for m in g["moves"][:k]:
                     board.push(m)
                 pol = student_for(a.student, g, k, a.offset)
-                d = FrictionEngine(ev, pol, settings).choose(board)
+                d = Engine(ev, pol, settings).choose(board)
                 real = g["moves"][k]
                 cands = {c.uci: c for c in d.candidates}
                 rc = cands.get(real.uci())
@@ -267,8 +280,7 @@ def bot_pick(dist, seed_key):
     return moves[-1]
 
 
-def play_game(arm, g, a, ev, allie, settings):
-    from friction_v2 import FrictionEngine
+def play_game(arm, g, a, ev, allie, settings, Engine):
     from .engine_compare import Ctx
     base, inc = parse_tc(g["tc"])
     inc = inc or 0
@@ -292,7 +304,7 @@ def play_game(arm, g, a, ev, allie, settings):
             if arm == "friction":
                 pol = get_policy(a.student, pl + a.offset, me + a.offset, g["tc"])
                 pol.set_clocks(opp_clock=left[not mover], my_clock=left[mover], opp_last_think=spend - inc)
-                d = FrictionEngine(ev, pol, settings).choose(board)
+                d = Engine(ev, pol, settings).choose(board)
                 mv, note = d.move, ("Stockfish's best" if d.san == d.best_san else f"friction (best was {d.best_san})")
             else:
                 mv = ev.analyse(board, 1, settings.root_depth)[0].move
@@ -332,7 +344,6 @@ def play_game(arm, g, a, ev, allie, settings):
 
 
 def run_match(a):
-    from friction_v2 import Settings
     from sf_eval import Evaluator
     from .engine_compare import AlliePolicy
     out = Path(a.out) / "match"
@@ -342,7 +353,8 @@ def run_match(a):
     if f.exists():
         for l in f.read_text().splitlines():
             r = json.loads(l); done[(r["player"], r["idx"], r["arm"])] = r
-    settings = Settings(root_depth=a.root_depth, reply_depth=a.reply_depth)
+    Engine, settings = make_engine(a)
+    (Path(a.out) / "engine.txt").write_text(a.engine_version)
     allie = AlliePolicy(a.allie_repo, a.threads) if not a.fake_bot else FakeBot()
     t0 = time.time()
     with Evaluator(a.engine, a.threads, 512) as ev, open(f, "a") as fout:
@@ -363,7 +375,7 @@ def run_match(a):
                     if (player, i, arm) in done:
                         continue
                     allie.cache = {}
-                    r = play_game(arm, g, a, ev, allie, settings)
+                    r = play_game(arm, g, a, ev, allie, settings, Engine)
                     r.update(player=player, idx=i)
                     fout.write(json.dumps(r) + "\n"); fout.flush()
                     done[(player, i, arm)] = r
@@ -459,6 +471,9 @@ def lv(q):
 
 
 def write(out, title, parts):
+    ver = out.parent / "engine.txt"
+    if ver.exists():
+        title += f" (friction engine {ver.read_text().strip()})"
     body = "".join(p[0] for p in parts)
     (out / "report.html").write_text(f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>{html.escape(title)}</title>"
                                      f"<style>{CSS}</style></head><body><h1>{html.escape(title)}</h1>{body}</body></html>")
@@ -633,6 +648,9 @@ def main(argv=None):
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--root-depth", type=int, default=16)
     ap.add_argument("--reply-depth", type=int, default=12)
+    ap.add_argument("--engine-version", choices=["v2", "v4"], default="v2",
+                    help="v2 = one opponent reply ahead; v4 = line search, two opponent decisions deep")
+    ap.add_argument("--inner-depth", type=int, default=12, help="v4: Stockfish depth inside the lines")
     ap.add_argument("--judge-depth", type=int, default=14, help="Stockfish depth used to grade moves")
     ap.add_argument("--offset", type=int, default=0, help="rating offset added for the models (e.g. Chess.com -> Lichess)")
     ap.add_argument("--seed", type=int, default=0)

@@ -79,6 +79,27 @@ def test_engine_runs_with_student(tmp_path):
     assert abs(sum(dist.values()) - 1) < 1e-5
 
 
+def test_line_search_v4_runs_and_stays_sound(tmp_path):
+    """v4 looks two opponent decisions deep; its pick must still be a sound move and the WDL leaf must be a distribution."""
+    p, _ = _save(tmp_path, src=True)
+    sys.path.insert(0, str(ROOT / "v2"))
+    sys.path.insert(0, str(ROOT / "v2" / "tests"))
+    sys.path.insert(0, str(ROOT / "v4"))
+    from friction_v4 import LineSearchEngine, SettingsV4
+    from test_friction_v2 import ScriptedEvaluator
+    pol = StudentPolicy(p, opp_elo=2400, my_elo=2300, tc="180+0", device="cpu")
+    board = chess.Board()
+    for u in "e2e4 e7e5 g1f3 b8c6".split():
+        board.push_uci(u)
+    eng = LineSearchEngine(ScriptedEvaluator(), pol, SettingsV4(root_multipv=3, inner_multipv=2, max_replies=3))
+    d = eng.choose(board)
+    assert d.move in board.legal_moves and eng.nodes > 1
+    chosen = [c for c in d.candidates if c.uci == d.move.uci()][0]
+    assert chosen.sound
+    w, dr, l = pol.wdl(board)
+    assert abs(w + dr + l - 1) < 1e-5
+
+
 def test_friction_tests_run_and_write_reports(tmp_path):
     """Both tests end to end on a tiny made-up player (random bot, shallow Stockfish), then the combined report."""
     import shutil, subprocess

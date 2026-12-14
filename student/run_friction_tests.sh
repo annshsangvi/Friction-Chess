@@ -4,6 +4,8 @@
 # Reports: results/friction_tests_top/replay/report.html and .../match/report.html
 #   cd ~/friction_student && bash student/run_friction_tests.sh          # both tests (about 4 hours)
 #   ONLY=replay bash student/run_friction_tests.sh                       # just test 1 (about 1.5 hours)
+#   ENGINE=v4 ONLY=replay bash student/run_friction_tests.sh             # same test, line-search engine (v4)
+#     -> results/friction_tests_top_v4, same positions/openings/dice as v2, so the two reports compare directly
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PY="$HOME/.venv312/bin/python"; [ -x "$PY" ] || PY="$HOME/Desktop/Chess Engine Expiremental/v2/.venv312/bin/python"
@@ -14,8 +16,9 @@ SF=$(command -v stockfish || echo /opt/homebrew/bin/stockfish)
 echo "== Picking players: downloading recent games of the top candidates (games since 1 Nov 2026 only)"
 "$PY" -m student.pick_players --since 2026-11-01 --months 2026-11 2026-12 --keep 5
 PLAYERS=($(cat results/strong/players.txt))        # usernames have no spaces
-OUT=results/friction_tests_top
-run() { caffeinate -dims "$PY" -u -m student.friction_tests "$@" --engine "$SF" --threads 8 --out "$OUT"; }
+ENGINE="${ENGINE:-v2}"
+OUT=results/friction_tests_top; [ "$ENGINE" = v2 ] || OUT="${OUT}_$ENGINE"
+run() { caffeinate -dims "$PY" -u -m student.friction_tests "$@" --engine "$SF" --threads 8 --out "$OUT" --engine-version "$ENGINE"; }
 if [ "${ONLY:-}" != "match" ]; then
   echo "== Test 1: replay of their real games"
   for P in "${PLAYERS[@]}"; do
