@@ -290,8 +290,9 @@ def test_engine_compare_inputs_match_training_rows(tmp_path):
         b = chess.Board()
         for u in ucis[:k]:
             b.push_uci(u)
-        hist, glob = pol._inputs(b)
+        hist, glob, gx = pol._inputs(b)
         assert (hist == rows["boards"][r]).all()
         assert np.allclose(glob, rows["glob"][r])
+        assert np.allclose(gx, rows["glob_x"][r])          # recipe v2 extras (real clocks: exact)
         d = pol.predict(b)
         assert set(d) == set(b.legal_moves) and abs(sum(d.values()) - 1) < 1e-5

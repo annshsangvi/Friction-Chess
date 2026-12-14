@@ -32,7 +32,7 @@ import chess.pgn
 import numpy as np
 import torch
 
-from .encode import HIST, MOVES, MOVE_IDX, glob_features, orient, parse_tc, raw_board
+from .encode import HIST, MOVES, MOVE_IDX, glob_features, orient, parse_tc, raw_board, think_features
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "v2"))
 
@@ -72,6 +72,8 @@ class StudentPolicy:
         ck = torch.load(path, map_location="cpu", weights_only=False)
         self.net = make(ck.get("preset", "s6"), **ck.get("kw", {}))
         self.net.load_state_dict(ck["model"])
+        self.v2 = ck.get("preset", "s6").endswith("v2")         # recipe v2: also previous think time + source flag
+        self.src = 0.0                                          # these tests use online games
         self.dev = torch.device(device)
         self.net.to(self.dev).eval()
         self.ctx, self.cache, self.calls = None, {}, 0
@@ -88,8 +90,11 @@ class StudentPolicy:
             if k - j >= 0:
                 hist[j] = orient(raws[k - j], white)
         c = self.ctx
-        g = glob_features(c.w, c.b, c.base, c.inc, c.clocks_for(k), k, board, white)
-        return hist, g
+        clocks = c.clocks_for(k)
+        g = glob_features(c.w, c.b, c.base, c.inc, clocks, k, board, white)
+        gx, _ = think_features(c.base, c.inc, clocks, k)
+        gx[2] = self.src
+        return hist, g, gx
 
     def predict(self, board):
         key = tuple(m.uci() for m in board.move_stack)
@@ -99,9 +104,12 @@ class StudentPolicy:
         if not legal:
             return {}
         self.calls += 1
-        hist, g = self._inputs(board)
+        hist, g, gx = self._inputs(board)
+        args = [torch.from_numpy(hist)[None].to(self.dev), torch.from_numpy(g)[None].to(self.dev)]
+        if self.v2:
+            args.append(torch.from_numpy(gx)[None].to(self.dev))
         with torch.no_grad():
-            pol, _ = self.net(torch.from_numpy(hist)[None].to(self.dev), torch.from_numpy(g)[None].to(self.dev))
+            pol = self.net(*args)[0]
         pol = pol[0].float().cpu()
         white = board.turn == chess.WHITE
         from .encode import mirror_uci
@@ -304,7 +312,7 @@ def summarise(rows):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--student", required=True, help="student_scale.pt from the Kaggle scale run")
+    ap.add_argument("--student", required=True, help="student model file (e.g. models/student_big_s6v2.pt)")
     ap.add_argument("--pgn", action="append", required=True)
     ap.add_argument("--player", action="append", required=True)
     ap.add_argument("--positions", type=int, default=25, help="engine positions per player")
