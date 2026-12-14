@@ -452,15 +452,32 @@ def write_replay_report(rows, out):
                     if dd["ci"] else "Too few positions for a range yet.")
     else:
         verdict = "Not enough positions where the real move matched exactly one of the two picks yet."
-    parts = [(f"<p class='big'>{html.escape(verdict)}</p>", verdict + "\n"),
+    small = min(f["n"], st["n"])
+    if small < 30:
+        verdict += (f" Note: only {f['n']} and {st['n']} positions are in the two compared groups; under about 30 each, "
+                    "a result can easily be luck, so treat it as a first look.")
+    how = ("How it works: we take positions from the player's real games where it was their OPPONENT's turn. The engine "
+           "says which move it would play there (the friction pick) and Stockfish says its best move. Then we look at the "
+           "move the opponent really played, and at the player's real answer to that move, graded by Stockfish. If the "
+           "opponent's real move was the friction pick, the player's answer counts in the friction group; if it was "
+           "Stockfish's move, in the Stockfish group. Positions where both picks were the same move, or the opponent "
+           "played something else, are shown but not compared.")
+    parts = [(f"<p class='big'>{html.escape(verdict)}</p><p>{html.escape(how)}</p>", verdict + "\n\n" + how + "\n"),
              ("<p class='muted'>Positions: the player's opponent to move, in the player's games. 'Friction-style' = the "
               "opponent really played the engine's friction pick (and it was not Stockfish's best). 'Stockfish-style' = "
               "they played Stockfish's best (and the friction pick was different).</p>",
               "Positions: the player's opponent to move, in the player's games. 'Friction-style' = the opponent really "
               "played the engine's friction pick (not Stockfish's best). 'Stockfish-style' = they played Stockfish's best.\n")]
-    head = ["After the opponent played...", "Positions", "Player's mistake rate", "Blunder rate", "Avg win chance lost"]
-    rr = [["the friction pick", f["n"], fmt(f["mistake"]) + fci(f["ci"]), fmt(f["blunder"]), fmt(f["avg_lost"])],
-          ["Stockfish's best", st["n"], fmt(st["mistake"]) + fci(st["ci"]), fmt(st["blunder"]), fmt(st["avg_lost"])]]
+    head = ["The opponent's real move was...", "Positions", "Player's mistake rate", "Blunder rate", "Avg win chance lost"]
+    extra = {}
+    for grp in ("same", "other"):
+        rs = [r for r in rows if r["group"] == grp]
+        extra[grp] = (len(rs), rate(rs), rate(rs, "blunder"),
+                      round(statistics.mean(r["reply"]["lost"] for r in rs), 1) if rs else None)
+    rr = [["the friction pick (not Stockfish's best)", f["n"], fmt(f["mistake"]) + fci(f["ci"]), fmt(f["blunder"]), fmt(f["avg_lost"])],
+          ["Stockfish's best (not the friction pick)", st["n"], fmt(st["mistake"]) + fci(st["ci"]), fmt(st["blunder"]), fmt(st["avg_lost"])],
+          ["the move both agreed on (not compared)", extra["same"][0], fmt(extra["same"][1]), fmt(extra["same"][2]), fmt(extra["same"][3])],
+          ["something else (not compared)", extra["other"][0], fmt(extra["other"][1]), fmt(extra["other"][2]), fmt(extra["other"][3])]]
     parts.append(("<h2>Main result</h2>" + table(head, rr), "## Main result\n\n" + md_table(head, rr)))
     head = ["Engine said the reply was risky", "Positions", "Engine's forecast of a big error", "What really happened (mistake rate)"]
     rr = [[b["band"], b["n"], fmt(b["forecast"]), fmt(b["real"]) + fci(b["ci"])] for b in s["forecast_bands"]]
