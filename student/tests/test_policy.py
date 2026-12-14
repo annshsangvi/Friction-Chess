@@ -77,3 +77,43 @@ def test_engine_runs_with_student(tmp_path):
     assert d.move in board.legal_moves and pol.calls > 0
     dist = pol.predict(chess.Board("8/8/8/8/8/5k2/8/4K2R w K - 0 1"))       # bare FEN works too
     assert abs(sum(dist.values()) - 1) < 1e-5
+
+
+def test_friction_tests_run_and_write_reports(tmp_path):
+    """Both tests end to end on a tiny made-up player (random bot, shallow Stockfish), then the combined report."""
+    import shutil, subprocess
+    import chess.pgn, random
+    sf = shutil.which("stockfish") or ("/usr/games/stockfish" if Path("/usr/games/stockfish").exists() else None)
+    if not sf:
+        import pytest
+        pytest.skip("no stockfish")
+    p, _ = _save(tmp_path, src=True)
+    rng = random.Random(1)
+    games = []
+    for i in range(8):
+        g, b = chess.pgn.Game(), chess.Board()
+        me_w = i % 2 == 0
+        g.headers.update({"White": "Tester" if me_w else f"o{i}", "Black": f"o{i}" if me_w else "Tester", "WhiteElo": "1500",
+                          "BlackElo": "1600", "TimeControl": "180+2", "UTCDate": f"2026.11.{i + 1:02d}", "Site": f"g{i}"})
+        node, left = g, [180, 180]
+        for k in range(30):
+            ms = list(b.legal_moves)
+            if not ms:
+                break
+            m = rng.choice(ms); node = node.add_variation(m); b.push(m)
+            left[k % 2] = max(1, left[k % 2] - rng.randint(0, 6) + 2); node.set_clock(left[k % 2])
+        games.append(str(g))
+    pgn = tmp_path / "t.pgn"; pgn.write_text("\n\n".join(games) + "\n")
+    common = ["--pgn", str(pgn), "--player", "Tester", "--student", str(p), "--engine", sf, "--threads", "1",
+              "--root-depth", "5", "--reply-depth", "3", "--judge-depth", "4", "--out", str(tmp_path / "o")]
+    run = lambda *x: subprocess.run([sys.executable, "-m", "student.friction_tests", *x], cwd=ROOT, capture_output=True,
+                                    text=True, timeout=600)
+    r1 = run("replay", *common, "--positions", "8")
+    r2 = run("match", *common, "--openings", "2", "--max-plies", "16", "--fake-bot")
+    assert r1.returncode == 0 and r2.returncode == 0, r1.stderr[-2000:] + r2.stderr[-2000:]
+    r3 = run("report", "--out", str(tmp_path / "o"))
+    assert r3.returncode == 0, r3.stderr[-2000:]
+    for t in ("replay", "match"):
+        h = (tmp_path / "o" / t / "report.html").read_text()
+        assert "What the numbers mean" in h and "Accuracy" in h
+    assert "Every move of every game" in (tmp_path / "o" / "match" / "report.md").read_text()
