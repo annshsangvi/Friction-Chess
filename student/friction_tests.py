@@ -187,7 +187,7 @@ def run_replay(a):
                 reply = g["moves"][k + 1]
                 q = judge_move(ev, after, reply, a.judge_depth)
                 ours = judge_move(ev, board, real, a.judge_depth)
-                r = dict(player=player, game=g["id"], date=g["date"], ply=k, move_no=k // 2 + 1,
+                r = dict(player=player, game=g["id"], date=g["date"], ply=k, tc=g["tc"], move_no=k // 2 + 1,
                          side="White" if board.turn == chess.WHITE else "Black",
                          real=board.san(real), friction=d.san, stockfish=d.best_san,
                          real_quality=ours, player_reply=after.san(reply), reply=q,
@@ -205,6 +205,25 @@ def run_replay(a):
                       f"(lost {q['lost']:.0f}% win chance)  [{time.time() - t0:.0f}s]", flush=True)
     rows = [r for r in done.values() if r["player"] in a.player]
     write_replay_report(rows, out)
+
+
+_TC = {}
+
+
+def speed_of(r):
+    """bullet (< 3 min), blitz (< 10 min), else rapid or slower; from the row, or looked up in results/strong/."""
+    tc = r.get("tc")
+    if tc is None:
+        key = r["player"]
+        if key not in _TC:
+            f = ROOT / "results" / "strong" / f"{key}_chesscom.pgn"
+            _TC[key] = {g["id"]: g["tc"] for g in load_games(f, key)} if f.exists() else {}
+        tc = _TC[key].get(r["game"])
+    base, inc = parse_tc(tc)
+    if base is None:
+        return None
+    t = base + 40 * (inc or 0)
+    return "bullet" if t < 180 else "blitz" if t < 600 else "rapid or slower"
 
 
 def replay_summary(rows):
@@ -226,8 +245,11 @@ def replay_summary(rows):
     bands = []
     for lo, hi, name in ((0, 5, "low (under 5%)"), (5, 15, "medium (5-15%)"), (15, 101, "high (15% or more)")):
         rs = [r for r in fc if lo <= r["forecast"] < hi]
+        for r in rs:
+            r["big_error"] = r["reply"]["lost"] >= 15            # same threshold as the engine's forecast
         bands.append(dict(band=name, n=len(rs), forecast=round(statistics.mean(r["forecast"] for r in rs), 1) if rs else None,
-                          real=round(rate(rs, "mistake"), 1) if rs else None, ci=boot_ci(by_game(rs), rate)))
+                          real=round(rate(rs, "big_error"), 1) if rs else None,
+                          ci=boot_ci(by_game(rs), lambda x: rate(x, "big_error"))))
     s["forecast_bands"] = bands
     return s
 
@@ -378,6 +400,14 @@ def match_summary(rows):
                       bot_accuracy=round(statistics.mean(r["bot_accuracy"] for r in rs if r["bot_accuracy"] is not None), 1) if rs else None,
                       our_accuracy=round(statistics.mean(r["our_accuracy"] for r in rs if r["our_accuracy"] is not None), 1) if rs else None)
     sd = lambda f: (lambda vs: round(statistics.mean(f(v) for v in vs), 2) if vs else None)
+    for arm in ("friction", "stockfish"):
+        rs = [v[arm] for v in pairs.values()]
+        bm = [m for r in rs for m in r["moves"] if m["who"] == "Bot"]
+        s[arm]["bot_moves"] = len(bm)
+        s[arm]["mist_per10"] = round(10 * sum(m["lost"] >= 10 for m in bm) / len(bm), 2) if bm else None
+        s[arm]["lost_per_move"] = round(statistics.mean(m["lost"] for m in bm), 2) if bm else None
+        wins = [r["plies"] for r in rs if r["score"] >= 0.97]
+        s[arm]["plies_to_win"] = round(statistics.mean(wins), 1) if wins else None
     s["score_diff"] = dict(value=sd(lambda v: 100 * (v[0]["friction"]["score"] - v[0]["stockfish"]["score"]))(list(keyed.values())),
                            ci=boot_ci(keyed, sd(lambda v: 100 * (v["friction"]["score"] - v["stockfish"]["score"]))))
     s["mistake_diff"] = dict(value=sd(lambda v: (v[0]["friction"]["bot_mistakes"] + v[0]["friction"]["bot_blunders"]
@@ -479,12 +509,25 @@ def write_replay_report(rows, out):
           ["the move both agreed on (not compared)", extra["same"][0], fmt(extra["same"][1]), fmt(extra["same"][2]), fmt(extra["same"][3])],
           ["something else (not compared)", extra["other"][0], fmt(extra["other"][1]), fmt(extra["other"][2]), fmt(extra["other"][3])]]
     parts.append(("<h2>Main result</h2>" + table(head, rr), "## Main result\n\n" + md_table(head, rr)))
-    head = ["Engine said the reply was risky", "Positions", "Engine's forecast of a big error", "What really happened (mistake rate)"]
+    head = ["Engine said the reply was risky", "Positions", "Engine's forecast: chance of a 15%+ error",
+            "What really happened: 15%+ errors"]
     rr = [[b["band"], b["n"], fmt(b["forecast"]), fmt(b["real"]) + fci(b["ci"])] for b in s["forecast_bands"]]
     parts.append(("<h2>Does the engine know when a move is risky for them?</h2><p class='muted'>For every position where the "
                   "real move was one of the engine's candidates: the engine's forecast that the player gives away 15%+ win "
                   "chance, against what the player really did. Good forecasts rise from top to bottom in both columns.</p>"
                   + table(head, rr), "## Does the engine know when a move is risky for them?\n\n" + md_table(head, rr)))
+    sp = ["Game speed", "Positions", "Friction-style: mistake rate", "Stockfish-style: mistake rate"]
+    spr = []
+    for name in ("bullet", "blitz", "rapid or slower"):
+        rs = [r for r in rows if speed_of(r) == name]
+        if rs:
+            ps = replay_summary(rs)
+            spr.append([name, len(rs), f"{fmt(ps['friction']['mistake'])} of {ps['friction']['n']}",
+                        f"{fmt(ps['stockfish']['mistake'])} of {ps['stockfish']['n']}"])
+    if spr:
+        parts.append(("<h2>By game speed</h2><p class='muted'>Bullet games have many time-scramble errors; if the "
+                      "difference only shows in bullet, it may be about the clock, not the move.</p>" + table(sp, spr),
+                      "## By game speed\n\n" + md_table(sp, spr)))
     per = ["Player", "Positions", "Friction-style: mistake rate", "Stockfish-style: mistake rate"]
     pr = []
     for p in sorted({r["player"] for r in rows}):
@@ -519,17 +562,26 @@ def write_match_report(rows, out):
     sd, md = s["score_diff"], s["mistake_diff"]
     verdict = (f"Over {s['pairs']} openings played twice, the friction engine scored {fmt(f['score'])} against the bot and plain "
                f"Stockfish {fmt(st['score'])} (difference {sd['value']:+.1f} points{fci(sd['ci'], ' points')}). The bot made "
-               f"{f['bot_mistakes']:.1f} mistakes or blunders per game against the friction engine and {st['bot_mistakes']:.1f} against "
-               f"Stockfish (difference {md['value']:+.2f}{fci(md['ci'], '')}). ")
+               f"{f['mist_per10']:.1f} mistakes or blunders per 10 of its moves against the friction engine and {st['mist_per10']:.1f} "
+               f"against Stockfish (per game: {f['bot_mistakes']:.1f} vs {st['bot_mistakes']:.1f}, difference "
+               f"{md['value']:+.2f}{fci(md['ci'], '')}). ")
     verdict += ("The friction engine did better." if sd["ci"] and sd["ci"][0] > 0 else
                 "Stockfish did better." if sd["ci"] and sd["ci"][1] < 0 else
                 "The score ranges overlap: more games are needed to tell them apart.")
+    if (f["score"] or 0) >= 90 and (st["score"] or 0) >= 90:
+        verdict += (" Both sides won almost every game (Stockfish is far stronger than the bot), so the score cannot "
+                    "separate them: look at the bot's mistakes per 10 moves and how fast the wins came instead.")
     parts = [(f"<p class='big'>{html.escape(verdict)}</p>", verdict + "\n")]
     head = ["", "Friction engine", "Plain Stockfish"]
     rr = [["Score (100 = win every game)", fmt(f["score"]), fmt(st["score"])],
           ["Wins / draws / losses", f"{f['wins']} / {f['draws']} / {f['losses']}", f"{st['wins']} / {st['draws']} / {st['losses']}"],
           ["Bot's mistakes + blunders per game", f"{f['bot_mistakes']:.2f}", f"{st['bot_mistakes']:.2f}"],
           ["Bot's blunders per game", f"{f['bot_blunders']:.2f}", f"{st['bot_blunders']:.2f}"],
+          ["Bot's mistakes + blunders per 10 bot moves (fair even when games have different lengths)",
+           f"{f['mist_per10']:.2f}", f"{st['mist_per10']:.2f}"],
+          ["Bot's average win chance lost per move", fmt(f["lost_per_move"]), fmt(st["lost_per_move"])],
+          ["Average game length of the wins, in plies (shorter = the bot cracked sooner)",
+           fmt(f["plies_to_win"], ""), fmt(st["plies_to_win"], "")],
           ["Bot's average accuracy", fmt(f["bot_accuracy"], ""), fmt(st["bot_accuracy"], "")],
           ["Our side's average accuracy", fmt(f["our_accuracy"], ""), fmt(st["our_accuracy"], "")]]
     parts.append(("<h2>Main result</h2>" + table(head, rr), "## Main result\n\n" + md_table(head, rr)))
