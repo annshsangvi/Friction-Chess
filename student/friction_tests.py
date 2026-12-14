@@ -164,6 +164,19 @@ def make_engine(a, version=None):
 
 
 # ---------------------------------------------------------------- test 1: replay
+def read_rows(path):
+    """Saved rows; a line cut off by Ctrl+C is dropped and rewritten clean, so that position is simply redone."""
+    rows, good = [], []
+    for l in Path(path).read_text().splitlines():
+        try:
+            rows.append(json.loads(l)); good.append(l)
+        except json.JSONDecodeError:
+            pass
+    if len(good) != len(Path(path).read_text().splitlines()):
+        Path(path).write_text("".join(x + "\n" for x in good))
+    return rows
+
+
 def replay_dir(a, v):
     """One folder per engine version; a single-version run keeps the old name 'replay'."""
     return Path(a.out) / ("replay" if len(versions(a)) == 1 else f"replay_{v}")
@@ -195,8 +208,8 @@ def run_replay(a):
         (d / "engine.txt").write_text(v)
         files[v] = d / "positions.jsonl"
         if files[v].exists():
-            for l in files[v].read_text().splitlines():
-                r = json.loads(l); done[v][(r["player"], r["game"], r["ply"])] = r
+            for r in read_rows(files[v]):
+                done[v][(r["player"], r["game"], r["ply"])] = r
     skip_file = Path(a.out) / "skipped_positions.txt"           # positions the cheap check ruled out (kept for resume)
     skipped = set(skip_file.read_text().splitlines()) if skip_file.exists() else set()
     engines = {v: make_engine(a, v) for v in vs}
@@ -474,8 +487,8 @@ def run_match(a):
         o.mkdir(parents=True, exist_ok=True)
         (o / "engine.txt").write_text(v)
         if (o / "games.jsonl").exists():
-            for l in (o / "games.jsonl").read_text().splitlines():
-                r = json.loads(l); done[v][(r["player"], r["idx"], r["arm"])] = r
+            for r in read_rows(o / "games.jsonl"):
+                done[v][(r["player"], r["idx"], r["arm"])] = r
     engines = {v: make_engine(a, v) for v in vs}
     allie = AlliePolicy(a.allie_repo, a.threads) if not a.fake_bot else FakeBot()
     t0 = time.time()
@@ -822,7 +835,7 @@ def main(argv=None):
         reps = {}
         for t, fn, name in (("replay", write_replay_report, "positions.jsonl"), ("match", write_match_report, "games.jsonl")):
             for p in sorted(Path(a.out).glob(f"{t}*/{name}")):
-                rows = [json.loads(l) for l in p.read_text().splitlines()]
+                rows = read_rows(p)
                 fn(rows, p.parent)
                 if t == "replay" and p.parent.name.startswith("replay_"):
                     reps[p.parent.name[len("replay_"):]] = rows
