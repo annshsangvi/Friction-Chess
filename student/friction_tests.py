@@ -251,7 +251,8 @@ def run_replay(a):
                 for v in todo:
                   Engine, settings = engines[v]
                   pol = student_for(a.student, g, k, a.offset)
-                  d = Engine(ev, pol, settings).choose(board)
+                  eng = Engine(ev, pol, settings, tc=g["tc"]) if v == "v2" else Engine(ev, pol, settings)
+                  d = eng.choose(board)
                   cands = {c.uci: c for c in d.candidates}
                   rc = cands.get(real.uci())
                   r = dict(player=player, game=g["id"], date=g["date"], ply=k, tc=g["tc"], move_no=k // 2 + 1,
@@ -262,7 +263,10 @@ def run_replay(a):
                          group=("friction" if real == d.move and d.san != d.best_san else
                                 "stockfish" if d.san != d.best_san and board.san(real) == d.best_san else
                                 "same" if d.san == d.best_san and real == d.move else "other"),
-                         forecast=None if rc is None else round(100 * rc.blunder_prob, 1),
+                         # forecast: calibrated when models/risk_calibration.json exists (v2), else raw
+                         forecast=None if rc is None else round(100 * (rc.blunder_prob if getattr(rc, "risk", None)
+                                                                       is None else rc.risk), 1),
+                         forecast_raw=None if rc is None else round(100 * rc.blunder_prob, 1),
                          forecast_gain=None if rc is None else round(100 * rc.gain, 1),
                          real_sound=None if rc is None else rc.sound, engine=v)
                   fouts[v].write(json.dumps(r) + "\n"); fouts[v].flush()

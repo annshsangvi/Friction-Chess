@@ -31,6 +31,7 @@ import chess
 
 from opponent_model import OpponentModel
 from sf_eval import win_prob
+import risk_calibration
 
 
 @dataclass
@@ -70,6 +71,7 @@ class Candidate:
     score: float
     sound: bool
     replies: list[Reply] = field(default_factory=list)
+    risk: float | None = None   # calibrated chance of a 15%+ error reply (see risk_calibration.py)
 
 
 @dataclass
@@ -97,10 +99,14 @@ def _top_replies(dist: dict[chess.Move, float], mass: float, k: int) -> list[tup
 
 
 class FrictionEngine:
-    def __init__(self, evaluator, opponent: OpponentModel, settings: Settings | None = None):
+    def __init__(self, evaluator, opponent: OpponentModel, settings: Settings | None = None,
+                 risk_cal: dict | None | str = "auto", tc: str | None = None):
         self.ev = evaluator
         self.opp = opponent
         self.s = settings or Settings()
+        # "auto": models/risk_calibration.json if it exists; None: show raw forecasts; or a loaded dict
+        self.risk_cal = risk_calibration.load() if risk_cal == "auto" else risk_cal
+        self.bullet = risk_calibration.is_bullet(tc)
 
     # --- opponent to move: expectation over the model -----------------------
     def _opp_node(self, board: chess.Board, plies_left: int):
@@ -170,7 +176,8 @@ class FrictionEngine:
                 base_wp=round(base, 4), expected_wp=round(expected, 4), gain=round(gain, 4),
                 blunder_prob=round(blunder, 4),
                 score=round(win_prob(l.cp) + s.friction_weight * gain, 5),
-                sound=sound, replies=replies))
+                sound=sound, replies=replies,
+                risk=round(risk_calibration.apply(self.risk_cal, blunder, self.bullet), 4) if sound else None))
         chosen = max((c for c in cands if c.sound), key=lambda c: c.score)
         return Decision(chess.Move.from_uci(chosen.uci), chosen.san, cands[0].san, cands,
                         time.time() - t0, self.ev.calls - calls0)
@@ -240,6 +247,8 @@ def main() -> None:
     ap.add_argument("--opp-clock", type=float, help="the opponent's clock in seconds now")
     ap.add_argument("--opp-last-think", type=float, help="seconds the opponent spent on their last move")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--risk-calibration", help="calibration json (default models/risk_calibration.json if it exists; "
+                                               "'none' shows the raw forecast)")
     add_common_args(ap)
     args = ap.parse_args()
     with Evaluator(args.engine, args.threads, args.hash) as ev:
@@ -253,16 +262,19 @@ def main() -> None:
         base = getattr(opp, "base", opp)
         if hasattr(base, "set_clocks"):
             base.set_clocks(args.opp_clock, args.my_clock, args.opp_last_think)
-        eng = FrictionEngine(ev, opp, settings_from_args(args))
+        cal = None if args.risk_calibration == "none" else risk_calibration.load(args.risk_calibration)
+        eng = FrictionEngine(ev, opp, settings_from_args(args), risk_cal=cal, tc=args.tc)
         d = eng.choose(board)
     if args.json:
         print(json.dumps(d.to_dict(), indent=2)); return
     print(f"Chosen: {d.san}   (Stockfish best: {d.best_san})   {d.seconds:.1f}s, {d.engine_calls} engine calls")
-    print(f"{'move':<8}{'cp':>6}{'loss':>6}{'sound':>7}{'gain%':>7}{'blund%':>8}{'score':>8}   likely replies")
+    print(f"Risk = chance the opponent's reply gives away 15%+ win chance "
+          f"({'calibrated on real games' if eng.risk_cal else 'RAW model forecast, not calibrated'})")
+    print(f"{'move':<8}{'cp':>6}{'loss':>6}{'sound':>7}{'gain%':>7}{'risk%':>8}{'score':>8}   likely replies")
     for c in d.candidates:
         reps = ", ".join(f"{r.san} {r.prob:.0%}" for r in c.replies[:4])
         print(f"{c.san:<8}{c.cp:>6}{c.cp_loss:>6}{'yes' if c.sound else 'no':>7}"
-              f"{100*c.gain:>7.1f}{100*c.blunder_prob:>8.1f}{c.score:>8.3f}   {reps}")
+              f"{100*c.gain:>7.1f}{'-' if c.risk is None else f'{100*c.risk:.1f}':>8}{c.score:>8.3f}   {reps}")
 
 
 if __name__ == "__main__":
