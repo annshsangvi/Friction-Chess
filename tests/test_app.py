@@ -36,6 +36,7 @@ class TestApp(unittest.TestCase):
         web_app.SESSION.san_history = []
         web_app.SESSION.human_color = chess.WHITE
         web_app.SESSION.ai_enabled = False
+        web_app.SESSION.engine_version = "v1"   # these tests cover the old engine
         web_app.SESSION.advisor_mode = False
         web_app.SESSION.last_telemetry = None
         web_app.SESSION.last_recommendations = None

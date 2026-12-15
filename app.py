@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import chess
+import chess.pgn
 import chess.svg
 from flask import Flask, Response, jsonify, render_template_string, request, stream_with_context
 
@@ -21,6 +22,7 @@ from advisor import recommend_moves
 from download_opponent import download_and_profile_opponent
 from friction_engine import STRICT_MAX_CPL_LOSS, load_weakness_profile, select_friction_move
 from stockfish_wrapper import StockfishEvaluator
+import v2_web
 
 app = Flask(__name__)
 
@@ -46,6 +48,13 @@ class GameSession:
         self.ai_enabled: bool = False
         self.san_history: list[str] = []
         self._evaluator: StockfishEvaluator | None = None
+        # v2 engine: s6v2 student as the opponent model, targeting the player whose PGN is loaded
+        self.engine_version: str = "v2"
+        self.v2 = v2_web.V2Analyzer(WORKSPACE_DIR)
+        self.v2_cfg: dict[str, Any] = {"pgn": "", "player": "", "opp_elo": None, "my_elo": None, "tc": None,
+                                       "depth": "normal", "opp_clock": None, "my_clock": None,
+                                       "player_color": None, "game": None, "ply": None}
+        self.last_v2: dict[str, Any] | None = None
         self._load_default_profile()
 
     def _load_default_profile(self) -> None:
@@ -83,9 +92,23 @@ class GameSession:
         san = self.board.san(move)
         self.board.push(move)
         self.san_history.append(san)
+        # clocks from a loaded game only describe that exact position
+        self.v2_cfg["opp_clock"] = self.v2_cfg["my_clock"] = None
+
+    def run_v2(self) -> dict[str, Any]:
+        c = self.v2_cfg
+        self.last_v2 = self.v2.analyse(
+            self.board, pgn=c["pgn"] or None, player=c["player"] or None, opp_elo=c["opp_elo"],
+            my_elo=c["my_elo"], tc=c["tc"], depth=c["depth"], opp_clock=c["opp_clock"], my_clock=c["my_clock"])
+        return self.last_v2
 
     def run_engine_turn(self) -> None:
         if self.board.is_game_over() or self.board.turn == self.human_color:
+            return
+        if self.engine_version == "v2":
+            result = self.run_v2()
+            result["played"] = True
+            self.push_move(chess.Move.from_uci(result["move"]))
             return
         profile = self.ensure_profile()
         evaluator = self.get_evaluator()
@@ -163,10 +186,21 @@ def _render_state(selected_sq: int | None = None, error: str | None = None) -> d
             if m.from_square == selected_sq:
                 squares_highlight[m.to_square] = "#90ee9099"
 
+    v2_result = SESSION.last_v2
+    arrows = []
+    if v2_result and v2_result.get("fen") == board.fen():
+        mv = chess.Move.from_uci(v2_result["move"])
+        arrows.append(chess.pgn.Arrow(mv.from_square, mv.to_square, color="#38bdf8cc"))
+        if not v2_result["same_as_best"]:
+            best = next(c for c in v2_result["candidates"] if c["san"] == v2_result["best"])
+            bm = chess.Move.from_uci(best["uci"])
+            arrows.append(chess.pgn.Arrow(bm.from_square, bm.to_square, color="#94a3b866"))
+
     svg_markup = chess.svg.board(
         board,
         orientation=SESSION.human_color,
         lastmove=last_move,
+        arrows=arrows,
         check=check_sq,
         fill=squares_highlight,
         coordinates=False,
@@ -194,6 +228,10 @@ def _render_state(selected_sq: int | None = None, error: str | None = None) -> d
         "advisor_mode": SESSION.advisor_mode,
         "ai_enabled": SESSION.ai_enabled,
         "legal_moves": legal_moves_uci,
+        "engine_version": SESSION.engine_version,
+        "v2_cfg": SESSION.v2_cfg,
+        "v2_result": v2_result,
+        "v2_pgns": v2_web.list_pgns(WORKSPACE_DIR),
         "error": error,
     }
 
@@ -403,6 +441,12 @@ HTML_TEMPLATE = """<!doctype html>
     }
     .move-input-row { display: flex; gap: 8px; width: 100%; }
     .move-input-row input { flex: 1; }
+    .badge.low { background: rgba(148, 163, 184, 0.18); color: var(--muted); }
+    .badge.medium { background: rgba(251, 191, 36, 0.18); color: var(--warn); }
+    .badge.high { background: rgba(74, 222, 128, 0.18); color: var(--good); }
+    .notice { font-size: 0.82rem; color: var(--warn); margin: 6px 0; }
+    .hint { font-size: 0.78rem; color: var(--muted); margin-top: 8px; line-height: 1.4; }
+    input[type="number"] { background:#0b1220; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:7px 8px; width:100%; }
   </style>
 </head>
 <body>
@@ -441,8 +485,15 @@ HTML_TEMPLATE = """<!doctype html>
               <option value="black">Black</option>
             </select>
           </div>
+          <div class="control-group full">
+            <label for="engine-select">Engine for auto-play</label>
+            <select id="engine-select">
+              <option value="v2">v2: s6v2 opponent model (recommended)</option>
+              <option value="v1">v1: weakness profile (old)</option>
+            </select>
+          </div>
           <div class="control-group">
-            <label for="profile-select">Weakness Profile JSON</label>
+            <label for="profile-select">Weakness Profile JSON (v1 only)</label>
             <select id="profile-select"></select>
           </div>
           <div class="control-group full">
@@ -480,6 +531,76 @@ HTML_TEMPLATE = """<!doctype html>
             <button id="dl-btn" class="primary">Download &amp; Profile</button>
           </div>
           <div id="dl-status" style="margin-top:6px;font-size:0.82rem;color:var(--accent);display:none;"></div>
+        </div>
+      </div>
+
+
+      <div class="card" id="v2-card">
+        <h1 style="font-size:1.1rem;">v2 Friction Engine</h1>
+        <div class="controls">
+          <div class="control-group">
+            <label for="v2-pgn">Player's games (PGN)</label>
+            <select id="v2-pgn"></select>
+          </div>
+          <div class="control-group">
+            <label for="v2-player">Player username</label>
+            <input type="text" id="v2-player" placeholder="as in the PGN" />
+          </div>
+          <div class="control-group full">
+            <div class="btn-row"><button id="v2-load-games">Load games</button>
+              <span id="v2-games-info" style="font-size:0.8rem;color:var(--muted);align-self:center;"></span></div>
+          </div>
+          <div class="control-group full">
+            <label for="v2-game">Game (newest first)</label>
+            <select id="v2-game"></select>
+          </div>
+          <div class="control-group full">
+            <label>Position: after <strong id="v2-ply-val">0</strong> half-moves</label>
+            <div class="slider-row">
+              <button id="v2-ply-prev" title="One half-move back">&lsaquo;</button>
+              <input type="range" id="v2-ply" min="0" max="0" value="0" />
+              <button id="v2-ply-next" title="One half-move forward">&rsaquo;</button>
+            </div>
+          </div>
+          <div class="control-group">
+            <label for="v2-opp-elo">Player's rating</label>
+            <input type="number" id="v2-opp-elo" />
+          </div>
+          <div class="control-group">
+            <label for="v2-my-elo">Your rating</label>
+            <input type="number" id="v2-my-elo" />
+          </div>
+          <div class="control-group">
+            <label for="v2-tc">Time control (e.g. 180+2)</label>
+            <input type="text" id="v2-tc" placeholder="unknown" />
+          </div>
+          <div class="control-group">
+            <label for="v2-depth">Search</label>
+            <select id="v2-depth">
+              <option value="fast">Fast (depth 14)</option>
+              <option value="normal">Normal (depth 18)</option>
+              <option value="deep">Deep (depth 22)</option>
+            </select>
+          </div>
+        </div>
+        <div class="btn-row"><button class="primary" id="v2-analyze">Find friction move</button></div>
+        <div id="v2-notice" class="notice" style="display:none;"></div>
+        <div id="v2-result" style="display:none;">
+          <div class="metrics-grid">
+            <div class="metric-box"><div class="lbl">Friction move</div><div class="val" id="v2-move">-</div></div>
+            <div class="metric-box"><div class="lbl">Stockfish best</div><div class="val" id="v2-best">-</div></div>
+            <div class="metric-box"><div class="lbl">Risk for them</div><div class="val" id="v2-risk">-</div></div>
+            <div class="metric-box"><div class="lbl">Cost to you</div><div class="val" id="v2-cost">-</div></div>
+          </div>
+          <div id="v2-summary" style="font-size:0.84rem;"></div>
+          <table>
+            <thead><tr><th>Move</th><th>Sound</th><th>Cost</th><th>Their blunder chance</th><th>Expected gain</th><th>Their likely replies</th></tr></thead>
+            <tbody id="v2-candidates"></tbody>
+          </table>
+          <div class="hint">Risk = chance the player's reply throws away 15% or more of their winning chances, by the
+            s6v2 model plus their own opening habits from the PGN. Low under 5%, medium 5 to 15%, high 15% or more.
+            Cost = winning chances you give up versus Stockfish's best move (capped at 3% and 50 centipawns).
+            Blue arrow: friction move. Grey arrow: Stockfish best.</div>
         </div>
       </div>
 
@@ -600,7 +721,8 @@ HTML_TEMPLATE = """<!doctype html>
       boardSvg.innerHTML = state.svg;
       renderLabels();
       statusText.textContent = state.status;
-      opponentLabel.textContent = `Target: ${state.profile_player}`;
+      opponentLabel.textContent = state.engine_version === "v2"
+        ? `Target: ${(state.v2_cfg && state.v2_cfg.player) || "general model"}` : `Target: ${state.profile_player}`;
 
       if (state.error) {
         errorBanner.style.display = "block";
@@ -637,6 +759,7 @@ HTML_TEMPLATE = """<!doctype html>
       document.getElementById("ai-toggle").checked = Boolean(state.ai_enabled);
 
       document.getElementById("move-history").textContent = formatHistory(state.history);
+      renderV2(state, null);
 
       const t = state.telemetry;
       if (!t) {
@@ -799,6 +922,7 @@ HTML_TEMPLATE = """<!doctype html>
           max_eval_drop_cp: Number(dropSlider.value),
           advisor_mode: document.getElementById("advisor-toggle").checked,
           ai_enabled: document.getElementById("ai-toggle").checked,
+          engine_version: document.getElementById("engine-select").value,
         }),
       }).then(r => r.json()).then(renderState);
     }
@@ -863,6 +987,121 @@ HTML_TEMPLATE = """<!doctype html>
     dropSlider.addEventListener("change", pushSettings);
     profileSelect.addEventListener("change", pushSettings);
 
+
+    // ------------------------------------------------------------------ v2 engine
+    const v2 = {
+      pgn: document.getElementById("v2-pgn"), player: document.getElementById("v2-player"),
+      game: document.getElementById("v2-game"), ply: document.getElementById("v2-ply"),
+      plyVal: document.getElementById("v2-ply-val"), oppElo: document.getElementById("v2-opp-elo"),
+      myElo: document.getElementById("v2-my-elo"), tc: document.getElementById("v2-tc"),
+      depth: document.getElementById("v2-depth"), notice: document.getElementById("v2-notice"),
+      info: document.getElementById("v2-games-info"),
+    };
+    let v2Games = [];
+    let v2Synced = false;
+    const pct = x => (100 * x).toFixed(1) + "%";
+    const esc = t => String(t ?? "").replace(/[&<>"]/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[ch]));
+
+    function v2Cfg() {
+      return { pgn: v2.pgn.value, player: v2.player.value.trim(), opp_elo: v2.oppElo.value, my_elo: v2.myElo.value,
+               tc: v2.tc.value, depth: v2.depth.value };
+    }
+
+    function renderV2(s, notice) {
+      document.getElementById("engine-select").value = s.engine_version;
+      const c = s.v2_cfg || {};
+      if (!v2Synced || v2.pgn.options.length !== (s.v2_pgns || []).length + 1) {
+        v2.pgn.innerHTML = `<option value="">(none: general model only)</option>` +
+          (s.v2_pgns || []).map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join("");
+        v2.pgn.value = c.pgn || "";
+        v2.player.value = c.player || "";
+        v2.depth.value = c.depth || "normal";
+        v2Synced = true;
+      }
+      if (c.opp_elo != null) v2.oppElo.value = c.opp_elo;
+      if (c.my_elo != null) v2.myElo.value = c.my_elo;
+      if (c.tc != null) v2.tc.value = c.tc;
+      v2.notice.style.display = notice ? "block" : "none";
+      v2.notice.textContent = notice || "";
+
+      const r = s.v2_result;
+      const box = document.getElementById("v2-result");
+      if (!r || (r.fen !== s.fen && !r.played)) { box.style.display = "none"; return; }
+      box.style.display = "block";
+      document.getElementById("v2-move").textContent = r.san;
+      document.getElementById("v2-best").textContent = r.best;
+      document.getElementById("v2-risk").innerHTML = `<span class="badge ${r.risk}">${r.risk.toUpperCase()}</span> ${pct(r.blunder_prob)}`;
+      document.getElementById("v2-cost").textContent = r.same_as_best ? "none" : pct(r.cost_wp);
+      const who = r.context.player || "the opponent";
+      document.getElementById("v2-summary").textContent = (r.played ? "Engine played: " : "") + (r.same_as_best
+        ? `${r.san} is also Stockfish's best move, and the most testing sound move against ${who}.`
+        : `${r.san} gives ${who} a ${pct(r.blunder_prob)} chance of a serious mistake (Stockfish's ${r.best}: ${pct(r.best_blunder_prob)}), for ${pct(r.cost_wp)} of winning chances. Ratings ${r.context.opp_elo} vs ${r.context.my_elo}, ${r.seconds}s.`);
+      document.getElementById("v2-candidates").innerHTML = r.candidates.map(cd => {
+        const chosen = cd.uci === r.move ? "chosen-row" : "";
+        const sound = cd.sound ? `<span class="badge safe">YES</span>` : `<span class="badge unsafe">NO</span>`;
+        const risk = cd.sound ? `<span class="badge ${cd.risk}">${pct(cd.blunder_prob)}</span>` : "-";
+        const reps = (cd.replies || []).slice(0, 4).map(x => `${esc(x.san)} ${Math.round(100 * x.prob)}%`).join(", ");
+        return `<tr class="${chosen}"><td><strong>${esc(cd.san)}</strong></td><td>${sound}</td><td>${pct(cd.wp_loss)}</td>
+          <td>${risk}</td><td>${cd.sound ? pct(cd.gain) : "-"}</td><td style="color:var(--muted)">${reps}</td></tr>`;
+      }).join("");
+    }
+
+    function fillGames(data) {
+      v2Games = data.games || [];
+      v2.info.textContent = data.error ? data.error : `${data.count} games, median rating ${data.median_elo ?? "?"}`;
+      v2.game.innerHTML = v2Games.map(g =>
+        `<option value="${g.idx}">${esc(g.date)}  ${g.color === "white" ? "vs" : "as Black vs"} ${esc(g.opponent)}  ${esc(g.result)}  (${esc(g.tc)})</option>`).join("");
+      setPlyRange();
+    }
+
+    function setPlyRange() {
+      const g = v2Games.find(x => String(x.idx) === v2.game.value);
+      v2.ply.max = g ? g.plies : 0;
+      if (Number(v2.ply.value) > Number(v2.ply.max)) v2.ply.value = v2.ply.max;
+      v2.plyVal.textContent = v2.ply.value;
+    }
+
+    async function v2Post(url, payload) {
+      const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      return res.json();
+    }
+
+    async function loadV2Position() {
+      if (!v2.game.value || busy) return;
+      busy = true;
+      try {
+        const data = await v2Post("/api/v2/position", { ...v2Cfg(), opp_elo: "", my_elo: "", tc: "",
+                                                        game: Number(v2.game.value), ply: Number(v2.ply.value) });
+        selectedSquare = null;
+        renderState(data);
+        renderV2(data, data.notice);
+      } finally { busy = false; }
+    }
+
+    document.getElementById("v2-load-games").addEventListener("click", async () => {
+      v2.info.textContent = "Reading games...";
+      const data = await v2Post("/api/v2/games", { pgn: v2.pgn.value, player: v2.player.value.trim() });
+      if (data.v2_cfg) { v2.player.value = data.v2_cfg.player; if (data.v2_cfg.opp_elo != null) v2.oppElo.value = data.v2_cfg.opp_elo; }
+      fillGames(data);
+      if (v2Games.length) { v2.ply.value = Math.min(20, v2.ply.max); v2.plyVal.textContent = v2.ply.value; loadV2Position(); }
+    });
+    v2.pgn.addEventListener("change", () => { v2.player.value = v2.pgn.value.replace(/_combined\\.pgn$|\\.pgn$/, ""); });
+    v2.game.addEventListener("change", () => { setPlyRange(); loadV2Position(); });
+    v2.ply.addEventListener("input", () => { v2.plyVal.textContent = v2.ply.value; });
+    v2.ply.addEventListener("change", loadV2Position);
+    document.getElementById("v2-ply-prev").addEventListener("click", () => { v2.ply.value = Math.max(0, Number(v2.ply.value) - 1); v2.plyVal.textContent = v2.ply.value; loadV2Position(); });
+    document.getElementById("v2-ply-next").addEventListener("click", () => { v2.ply.value = Math.min(Number(v2.ply.max), Number(v2.ply.value) + 1); v2.plyVal.textContent = v2.ply.value; loadV2Position(); });
+
+    document.getElementById("v2-analyze").addEventListener("click", async () => {
+      if (busy) return;
+      const btn = document.getElementById("v2-analyze");
+      btn.disabled = true; btn.textContent = "Thinking (10-60s)...";
+      try { await apiPost("/api/v2/analyze", v2Cfg()); }
+      finally { btn.disabled = false; btn.textContent = "Find friction move"; }
+    });
+
+    document.getElementById("engine-select").addEventListener("change", pushSettings);
+
     loadInitial();
   </script>
 </body>
@@ -914,6 +1153,8 @@ def api_settings() -> Any:
                 SESSION.last_recommendations = None
         if "ai_enabled" in data:
             SESSION.ai_enabled = bool(data["ai_enabled"])
+        if data.get("engine_version") in ("v1", "v2"):
+            SESSION.engine_version = data["engine_version"]
         if "profile_path" in data and data["profile_path"]:
             try:
                 SESSION.ensure_profile(str(data["profile_path"]))
@@ -947,7 +1188,8 @@ def api_new_game() -> Any:
 
         error = None
         try:
-            SESSION.ensure_profile(data.get("profile_path"))
+            if SESSION.engine_version == "v1" or data.get("profile_path"):
+                SESSION.ensure_profile(data.get("profile_path"))
             if SESSION.ai_enabled and SESSION.human_color == chess.BLACK:
                 SESSION.run_engine_turn()
             if SESSION.advisor_mode:
@@ -1104,6 +1346,104 @@ def api_download_opponent_stream() -> Any:
             yield f"data: {json.dumps(item)}\n\n"
 
     return Response(generate(), mimetype="text/event-stream")
+
+
+# ----------------------------------------------------------------------------- v2 engine
+def _opt_int(x: Any) -> int | None:
+    try:
+        return int(x) if x not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _opt_float(x: Any) -> float | None:
+    try:
+        return float(x) if x not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _apply_v2_cfg(data: dict[str, Any]) -> None:
+    c = SESSION.v2_cfg
+    if "pgn" in data:
+        if data["pgn"] != c["pgn"]:
+            c.update(game=None, ply=None, player_color=None)
+        c["pgn"] = str(data["pgn"] or "")
+        if c["pgn"] and not data.get("player"):
+            c["player"] = v2_web.default_player(c["pgn"])
+    if data.get("player"):
+        c["player"] = str(data["player"]).strip()
+    for k in ("opp_elo", "my_elo"):
+        if k in data:
+            c[k] = _opt_int(data[k])
+    for k in ("opp_clock", "my_clock"):
+        if k in data:
+            c[k] = _opt_float(data[k])
+    if "tc" in data:
+        c["tc"] = str(data["tc"]).strip() or None
+    if data.get("depth") in v2_web.DEPTHS:
+        c["depth"] = data["depth"]
+
+
+@app.route("/api/v2/games", methods=["POST"])
+def api_v2_games() -> Any:
+    data = request.get_json(silent=True) or {}
+    with SESSION.lock:
+        _apply_v2_cfg(data)
+        c = SESSION.v2_cfg
+        try:
+            listing = SESSION.v2.game_list(c["pgn"], c["player"])
+        except Exception as exc:
+            return jsonify({"error": str(exc), "games": []}), 400
+        if c["opp_elo"] is None:
+            c["opp_elo"] = listing["median_elo"]
+        return jsonify({**listing, "v2_cfg": c})
+
+
+@app.route("/api/v2/position", methods=["POST"])
+def api_v2_position() -> Any:
+    """Jump to a position in one of the player's games: you become the side to move, the player your opponent."""
+    data = request.get_json(silent=True) or {}
+    with SESSION.lock:
+        _apply_v2_cfg(data)
+        c = SESSION.v2_cfg
+        try:
+            pos = SESSION.v2.position(c["pgn"], c["player"], int(data.get("game", 0)), int(data.get("ply", 0)))
+        except Exception as exc:
+            return jsonify(_render_state(error=str(exc))), 400
+        board = chess.Board()
+        san = []
+        for mv in pos.board.move_stack:
+            san.append(board.san(mv))
+            board.push(mv)
+        SESSION.board, SESSION.san_history = board, san
+        SESSION.human_color = board.turn
+        SESSION.ai_enabled = False
+        SESSION.last_telemetry = SESSION.last_recommendations = SESSION.last_v2 = None
+        c.update(opp_elo=pos.opp_elo or c["opp_elo"], my_elo=pos.my_elo, tc=pos.tc,
+                 opp_clock=pos.opp_clock, my_clock=pos.my_clock,
+                 player_color="white" if pos.player_color == chess.WHITE else "black",
+                 game=int(data.get("game", 0)), ply=len(san))
+        note = None
+        if board.turn == pos.player_color and not board.is_game_over():
+            note = (f"It is {c['player']}'s move here. The friction move is for the side to move, so step one "
+                    f"move forward or back to get a move against {c['player']}.")
+        return jsonify({**_render_state(), "notice": note})
+
+
+@app.route("/api/v2/analyze", methods=["POST"])
+def api_v2_analyze() -> Any:
+    data = request.get_json(silent=True) or {}
+    with SESSION.lock:
+        _apply_v2_cfg(data)
+        error = None
+        try:
+            SESSION.run_v2()
+        except FileNotFoundError as exc:
+            error = f"{exc}. Run  bash student/run_app_mac.sh  once to fetch the model and find Stockfish."
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        return jsonify(_render_state(error=error))
 
 
 if __name__ == "__main__":
