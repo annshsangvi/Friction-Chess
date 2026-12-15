@@ -597,8 +597,10 @@ HTML_TEMPLATE = """<!doctype html>
             <thead><tr><th>Move</th><th>Sound</th><th>Cost</th><th>Their blunder chance</th><th>Expected gain</th><th>Their likely replies</th></tr></thead>
             <tbody id="v2-candidates"></tbody>
           </table>
-          <div class="hint">Risk = chance the player's reply throws away 15% or more of their winning chances, by the
-            s6v2 model plus their own opening habits from the PGN. Low under 5%, medium 5 to 15%, high 15% or more.
+          <div class="hint">Risk = chance the player's reply throws away 15% or more of their winning chances, from the
+            s6v2 model plus their own opening habits in the PGN, calibrated on real games when
+            models/risk_calibration.json exists. Low / medium / high bands: in tests on top players' games the real
+            mistake rates were about 0.4% / 2.6% / 11.7%.
             Cost = winning chances you give up versus Stockfish's best move (capped at 3% and 50 centipawns).
             Blue arrow: friction move. Grey arrow: Stockfish best.</div>
         </div>
@@ -1030,16 +1032,17 @@ HTML_TEMPLATE = """<!doctype html>
       box.style.display = "block";
       document.getElementById("v2-move").textContent = r.san;
       document.getElementById("v2-best").textContent = r.best;
-      document.getElementById("v2-risk").innerHTML = `<span class="badge ${r.risk}">${r.risk.toUpperCase()}</span> ${pct(r.blunder_prob)}`;
+      document.getElementById("v2-risk").innerHTML = `<span class="badge ${r.risk}">${r.risk.toUpperCase()}</span> ${pct(r.risk_prob)}`;
       document.getElementById("v2-cost").textContent = r.same_as_best ? "none" : pct(r.cost_wp);
       const who = r.context.player || "the opponent";
       document.getElementById("v2-summary").textContent = (r.played ? "Engine played: " : "") + (r.same_as_best
         ? `${r.san} is also Stockfish's best move, and the most testing sound move against ${who}.`
-        : `${r.san} gives ${who} a ${pct(r.blunder_prob)} chance of a serious mistake (Stockfish's ${r.best}: ${pct(r.best_blunder_prob)}), for ${pct(r.cost_wp)} of winning chances. Ratings ${r.context.opp_elo} vs ${r.context.my_elo}, ${r.seconds}s.`);
+        : `${r.san} gives ${who} a ${pct(r.risk_prob)} chance of a serious mistake (Stockfish's ${r.best}: ${pct(r.best_risk_prob)}), for ${pct(r.cost_wp)} of winning chances. Ratings ${r.context.opp_elo} vs ${r.context.my_elo}, ${r.seconds}s.`)
+        + (r.context.calibrated ? "" : " (Raw model forecast: no risk calibration file found.)");
       document.getElementById("v2-candidates").innerHTML = r.candidates.map(cd => {
         const chosen = cd.uci === r.move ? "chosen-row" : "";
         const sound = cd.sound ? `<span class="badge safe">YES</span>` : `<span class="badge unsafe">NO</span>`;
-        const risk = cd.sound ? `<span class="badge ${cd.risk}">${pct(cd.blunder_prob)}</span>` : "-";
+        const risk = cd.sound ? `<span class="badge ${cd.risk_band}">${pct(cd.risk_prob)}</span>` : "-";
         const reps = (cd.replies || []).slice(0, 4).map(x => `${esc(x.san)} ${Math.round(100 * x.prob)}%`).join(", ");
         return `<tr class="${chosen}"><td><strong>${esc(cd.san)}</strong></td><td>${sound}</td><td>${pct(cd.wp_loss)}</td>
           <td>${risk}</td><td>${cd.sound ? pct(cd.gain) : "-"}</td><td style="color:var(--muted)">${reps}</td></tr>`;

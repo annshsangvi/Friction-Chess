@@ -26,7 +26,9 @@ for p in (str(V2_DIR), str(ROOT)):
 from friction_v2 import FrictionEngine, Settings      # noqa: E402  (light: chess + stdlib only)
 from pgn_data import load_player_games                  # noqa: E402
 
-# Same thresholds as the friction tests (student/friction_tests.py): chance the reply gives away 15%+ win prob.
+# Bands on the RAW model forecast (chance the reply gives away 15%+ win prob), as in student/friction_tests.py.
+# On held-out top-player games the real mistake rates in these bands were about 0.4% / 2.6% / 11.7%.
+# The percentage shown is the calibrated chance (v2/risk_calibration.py) when models/risk_calibration.json exists.
 RISK_BANDS = ((0.05, "low"), (0.15, "medium"), (1.01, "high"))
 DEPTHS = {"fast": 14, "normal": 18, "deep": 22}
 
@@ -178,8 +180,10 @@ class V2Analyzer:
             if hasattr(base, "set_clocks"):
                 base.set_clocks(opp_clock, my_clock, None)
             settings = Settings(root_depth=DEPTHS.get(depth, 18), plies=plies)
-            d = FrictionEngine(ev, opp, settings).choose(board)
-        return summarise(d, board, opp_elo=opp_elo, my_elo=my_elo, tc=tc, player=player)
+            eng = FrictionEngine(ev, opp, settings, tc=tc)    # loads models/risk_calibration.json if present
+            d = eng.choose(board)
+        return summarise(d, board, opp_elo=opp_elo, my_elo=my_elo, tc=tc, player=player,
+                         calibrated=eng.risk_cal is not None)
 
     def close(self) -> None:
         if self._ev is not None:
@@ -197,14 +201,22 @@ def summarise(d, board: chess.Board, **context) -> dict[str, Any]:
         "side": "white" if board.turn == chess.WHITE else "black",
         "risk": risk_band(chosen.blunder_prob),
         "blunder_prob": chosen.blunder_prob,
+        "risk_prob": _shown(chosen),
         "gain": chosen.gain,
         "cost_wp": chosen.wp_loss,
         "cost_cp": chosen.cp_loss,
         "eval_cp": chosen.cp,
         "same_as_best": d.move.uci() == best.uci,
-        "best_blunder_prob": best.blunder_prob,
+        "best_risk_prob": _shown(best),
         "context": context,
     })
-    for c in out["candidates"]:
-        c["risk"] = risk_band(c["blunder_prob"]) if c["sound"] else None
+    for c, cand in zip(out["candidates"], d.candidates):
+        c["risk_band"] = risk_band(cand.blunder_prob) if cand.sound else None
+        c["risk_prob"] = _shown(cand) if cand.sound else None
     return out
+
+
+def _shown(c) -> float:
+    """Calibrated chance when the engine had a calibration, else the raw model forecast."""
+    r = getattr(c, "risk", None)
+    return c.blunder_prob if r is None else r

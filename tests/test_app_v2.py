@@ -89,7 +89,7 @@ class TestAppV2(unittest.TestCase):
         self.assertIsNone(data["error"], data["error"])
         r = data["v2_result"]
         self.assertIn(r["move"], data["legal_moves"])
-        self.assertIn(r["risk"], ("low", "medium", "high"))
+        self.assertIn(r["risk"], ("low", "medium", "high")); self.assertIn("risk_prob", r)
         self.assertIn("<line", data["svg"])                      # arrow drawn on the board
         self.assertTrue(any(c["uci"] == r["move"] and c["sound"] for c in r["candidates"]))
 
