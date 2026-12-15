@@ -54,7 +54,7 @@ class GameSession:
         self.engine_version: str = "v2"
         self.v2 = v2_web.V2Analyzer(WORKSPACE_DIR)
         self.v2_cfg: dict[str, Any] = {"pgn": "", "player": "", "opp_elo": None, "my_elo": None, "tc": None,
-                                       "depth": "normal", "opp_clock": None, "my_clock": None,
+                                       "depth": v2_web.DEFAULT_DEPTH, "opp_clock": None, "my_clock": None,
                                        "player_color": None, "game": None, "ply": None}
         self.last_v2: dict[str, Any] | None = None
         self._load_default_profile()
@@ -103,6 +103,62 @@ class GameSession:
             self.board, pgn=c["pgn"] or None, player=c["player"] or None, opp_elo=c["opp_elo"],
             my_elo=c["my_elo"], tc=c["tc"], depth=c["depth"], opp_clock=c["opp_clock"], my_clock=c["my_clock"])
         return self.last_v2
+
+    def v2_kwargs(self) -> dict[str, Any]:
+        c = self.v2_cfg
+        return dict(pgn=c["pgn"] or None, player=c["player"] or None, opp_elo=c["opp_elo"], my_elo=c["my_elo"],
+                    tc=c["tc"], depth=c["depth"], opp_clock=c["opp_clock"], my_clock=c["my_clock"])
+
+    def prefetch_v2(self) -> None:
+        """Start the v2 analysis of what you will probably ask next, in the background, while you think.
+
+        Our side = the engine's side when it plays for you (auto-play), else the side playing AGAINST the loaded
+        player, else whoever is to move. On our turn: this position first, then the positions after our friction
+        move and their likeliest replies. On their turn: the positions after their likeliest replies.
+        When you are stepping through one of their games, the next position in that game where it is our turn too.
+        """
+        board = self.board
+        if self.engine_version != "v2" or board.is_game_over():
+            return
+        c = self.v2_cfg
+        sig = (board.fen(), tuple(board.move_stack[-8:]), tuple(sorted((k, str(v)) for k, v in c.items())),
+               self.ai_enabled, self.human_color, (self.last_v2 or {}).get("move"))
+        if sig == getattr(self, "_prefetch_sig", None):
+            return
+        self._prefetch_sig = sig
+        if self.ai_enabled:
+            ours = not self.human_color
+        elif c.get("player_color") in ("white", "black"):
+            ours = c["player_color"] != "white"     # chess.WHITE is True
+        else:
+            ours = board.turn
+        kw = self.v2_kwargs()
+        items: list[tuple[chess.Board, dict[str, Any], int]] = []
+        if board.turn == ours:
+            items.append((board, kw, 0))
+            done = self.v2.cached(board, **kw)
+            if done:
+                after = board.copy()
+                after.push(chess.Move.from_uci(done["move"]))
+                items.append((after, {**kw, "opp_clock": None, "my_clock": None}, 3))
+        else:
+            items.append((board, kw, 3))
+        # stepping through one of their games: the next position in it where it is our turn, as the slider loads it
+        if c.get("game") is not None and c.get("pgn") and c.get("player"):
+            try:
+                ply = len(board.move_stack)
+                for nxt in (ply + 1, ply + 2):
+                    pos = self.v2.position(c["pgn"], c["player"], int(c["game"]), nxt)
+                    if len(pos.board.move_stack) != nxt or pos.board.move_stack[:ply] != board.move_stack:
+                        break
+                    if pos.board.turn == ours:
+                        items.insert(1, (pos.board, {**kw, "opp_elo": pos.opp_elo or c["opp_elo"], "my_elo": pos.my_elo,
+                                                     "tc": pos.tc, "opp_clock": pos.opp_clock,
+                                                     "my_clock": pos.my_clock}, 0))
+                        break
+            except Exception:
+                pass
+        self.v2.prefetch(items)
 
     def run_engine_turn(self) -> None:
         if self.board.is_game_over() or self.board.turn == self.human_color:
@@ -223,6 +279,14 @@ def _render_state(selected_sq: int | None = None, error: str | None = None) -> d
 
     legal_moves_uci = [m.uci() for m in board.legal_moves]
 
+    v2_ready = False
+    if SESSION.engine_version == "v2":
+        try:
+            SESSION.prefetch_v2()       # think ahead in the background while you look at the board
+            v2_ready = not board.is_game_over() and SESSION.v2.cached(board, **SESSION.v2_kwargs()) is not None
+        except Exception:
+            traceback.print_exc()
+
     return {
         "svg": svg_markup,
         "fen": board.fen(),
@@ -245,6 +309,7 @@ def _render_state(selected_sq: int | None = None, error: str | None = None) -> d
         "engine_version": SESSION.engine_version,
         "v2_cfg": SESSION.v2_cfg,
         "v2_result": v2_result,
+        "v2_ready": v2_ready,
         "v2_pgns": v2_web.list_pgns(WORKSPACE_DIR),
         "error": error,
     }
@@ -591,13 +656,14 @@ HTML_TEMPLATE = """<!doctype html>
           <div class="control-group">
             <label for="v2-depth">Search</label>
             <select id="v2-depth">
-              <option value="fast">Fast (depth 14)</option>
-              <option value="normal">Normal (depth 18)</option>
-              <option value="deep">Deep (depth 22)</option>
+              <option value="fast">Quick (depth 14, as tested; a few seconds)</option>
+              <option value="normal">Normal (depth 18, about 4x slower)</option>
+              <option value="deep">Deep (depth 22, slow)</option>
             </select>
           </div>
         </div>
-        <div class="btn-row"><button class="primary" id="v2-analyze">Find friction move</button></div>
+        <div class="btn-row"><button class="primary" id="v2-analyze">Find friction move</button>
+          <span id="v2-ready" style="font-size:0.8rem;color:var(--muted);align-self:center;"></span></div>
         <div id="v2-notice" class="notice" style="display:none;"></div>
         <div id="v2-result" style="display:none;">
           <div class="metrics-grid">
@@ -1045,12 +1111,13 @@ HTML_TEMPLATE = """<!doctype html>
           (s.v2_pgns || []).map(p => `<option value="${esc(p)}">${esc(p)}</option>`).join("");
         v2.pgn.value = c.pgn || "";
         v2.player.value = c.player || "";
-        v2.depth.value = c.depth || "normal";
+        v2.depth.value = c.depth || "fast";
         v2Synced = true;
       }
       if (c.opp_elo != null) v2.oppElo.value = c.opp_elo;
       if (c.my_elo != null) v2.myElo.value = c.my_elo;
       if (c.tc != null) v2.tc.value = c.tc;
+      showV2Ready(s.v2_ready, null);
       notice = notice || s.error;
       v2.notice.style.display = notice ? "block" : "none";
       v2.notice.textContent = notice || "";
@@ -1066,7 +1133,8 @@ HTML_TEMPLATE = """<!doctype html>
       const who = r.context.player || "the opponent";
       document.getElementById("v2-summary").textContent = (r.played ? "Engine played: " : "") + (r.same_as_best
         ? `${r.san} is also Stockfish's best move, and the most testing sound move against ${who}.`
-        : `${r.san} gives ${who} a ${pct(r.risk_prob)} chance of a serious mistake (Stockfish's ${r.best}: ${pct(r.best_risk_prob)}), for ${pct(r.cost_wp)} of winning chances. Ratings ${r.context.opp_elo} vs ${r.context.my_elo}, ${r.seconds}s.`)
+        : `${r.san} gives ${who} a ${pct(r.risk_prob)} chance of a serious mistake (Stockfish's ${r.best}: ${pct(r.best_risk_prob)}), for ${pct(r.cost_wp)} of winning chances. Ratings ${r.context.opp_elo} vs ${r.context.my_elo}.`)
+        + ` Search ${r.seconds}s` + (r.from_cache ? ", done in the background before you asked." : ".")
         + (r.context.calibrated ? "" : " (Raw model forecast: no risk calibration file found.)");
       document.getElementById("v2-candidates").innerHTML = r.candidates.map(cd => {
         const chosen = cd.uci === r.move ? "chosen-row" : "";
@@ -1123,10 +1191,25 @@ HTML_TEMPLATE = """<!doctype html>
     document.getElementById("v2-ply-prev").addEventListener("click", () => { v2.ply.value = Math.max(0, Number(v2.ply.value) - 1); v2.plyVal.textContent = v2.ply.value; loadV2Position(); });
     document.getElementById("v2-ply-next").addEventListener("click", () => { v2.ply.value = Math.min(Number(v2.ply.max), Number(v2.ply.value) + 1); v2.plyVal.textContent = v2.ply.value; loadV2Position(); });
 
+    // The server analyses likely next positions in the background; show when this one is ready.
+    function showV2Ready(ready, pending) {
+      const el = document.getElementById("v2-ready");
+      if (!el) return;
+      el.textContent = ready ? "Ready: worked out in the background, click for an instant answer."
+        : (pending ? "Working on it in the background..." : "");
+    }
+    setInterval(async () => {
+      if (busy || document.hidden || document.getElementById("engine-select").value !== "v2") return;
+      try {
+        const r = await fetch("/api/v2/ready");
+        if (r.ok) { const d = await r.json(); showV2Ready(d.ready, d.pending); }
+      } catch (e) { /* server restarting: ignore */ }
+    }, 2000);
+
     document.getElementById("v2-analyze").addEventListener("click", async () => {
       if (busy) { showError("Still busy with the last request: wait a moment and click again."); return; }
       const btn = document.getElementById("v2-analyze");
-      btn.disabled = true; btn.textContent = "Thinking (10-60s)...";
+      btn.disabled = true; btn.textContent = "Thinking...";
       try { await apiPost("/api/v2/analyze", v2Cfg()); }
       finally { btn.disabled = false; btn.textContent = "Find friction move"; }
     });
@@ -1478,6 +1561,16 @@ def api_v2_analyze() -> Any:
         return jsonify(_render_state(error=error))
 
 
+@app.route("/api/v2/ready")
+def api_v2_ready() -> Any:
+    """Cheap poll (no session lock): is the friction move for the current position already worked out?"""
+    board = SESSION.board.copy()
+    ready = False
+    if SESSION.engine_version == "v2" and not board.is_game_over():
+        ready = SESSION.v2.cached(board, **SESSION.v2_kwargs()) is not None
+    return jsonify({"ready": ready, "pending": SESSION.v2.pending()})
+
+
 @app.errorhandler(Exception)
 def _api_error(exc: Exception) -> Any:
     """Any crash comes back as JSON with the message, so the page can show it (full traceback in the Terminal)."""
@@ -1488,4 +1581,7 @@ def _api_error(exc: Exception) -> Any:
 
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=False)
+    try:
+        app.run(host="127.0.0.1", port=5000, debug=False)
+    finally:
+        SESSION.v2.close()      # stop Stockfish so Ctrl+C really quits

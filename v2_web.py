@@ -8,8 +8,13 @@ Nothing heavy is imported until it is needed, so the app still starts without to
 """
 from __future__ import annotations
 
+import copy
+import os
 import sys
 import threading
+import time
+import traceback
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,7 +35,11 @@ from pgn_data import load_player_games                  # noqa: E402
 # On held-out top-player games the real mistake rates in these bands were about 0.4% / 2.6% / 11.7%.
 # The percentage shown is the calibrated chance (v2/risk_calibration.py) when models/risk_calibration.json exists.
 RISK_BANDS = ((0.05, "low"), (0.15, "medium"), (1.01, "high"))
+# Root search depth per preset. "fast" (depth 14) is the default: it is the depth the big replay test and the risk
+# calibration were run at, it is 4-5x quicker than 18, and on 20 AV959 positions it picked the same move as depth 18
+# 17-19 times out of 20 (about as often as depth 18 agrees with itself on 1 vs 4 threads), none worse at depth 24.
 DEPTHS = {"fast": 14, "normal": 18, "deep": 22}
+DEFAULT_DEPTH = "fast"
 
 
 def risk_band(blunder_prob: float) -> str:
@@ -78,17 +87,60 @@ class Position:
     my_clock: float | None   # side to move's clock (when it is not the player's turn)
 
 
-class V2Analyzer:
-    """Holds one Stockfish process and one loaded opponent model; rebuilds the model only when its inputs change."""
+def default_threads() -> int:
+    """Stockfish threads (FRICTION_THREADS to change). More threads do NOT make a fixed-depth search finish sooner:
+    the extra threads search wider, so it takes as long or longer (measured: depth 18, 8 candidates, 1 thread 23 s
+    vs 4 threads 33 s on the same 7 positions). 4 is what the app always used; try others with v2/speed_check.py."""
+    return _int(os.environ.get("FRICTION_THREADS")) or 4
 
-    def __init__(self, folder: Path = ROOT, stockfish: str | None = None, threads: int = 4, hash_mb: int = 256):
+
+def default_hash_mb() -> int:
+    return _int(os.environ.get("FRICTION_HASH_MB")) or 1024
+
+
+@dataclass
+class _Job:
+    key: tuple
+    board: chess.Board
+    kwargs: dict
+    expand: int = 0       # > 0: the opponent is to move here; queue the positions after their top `expand` replies
+
+
+class V2Analyzer:
+    """Holds one Stockfish process and one loaded opponent model for the whole app session.
+
+    Speed (the deep 8-candidate Stockfish search is most of the time, so the trick is to not wait for it):
+      * Stockfish keeps its hash table and our eval caches between moves, and uses all performance cores.
+      * The model file and the player's opening book are loaded once, not again for every game or rating.
+      * Finished results are kept: asking for a position again is instant.
+      * prefetch() analyses positions you are likely to ask for next in a background thread while you think.
+        A real request always goes first: it stops the background search at once (the job is put back
+        in the queue) unless the background is already working on that very position, then it just waits for it.
+    Results are the same as before for the same position and settings: this only changes when work is done.
+    """
+
+    def __init__(self, folder: Path = ROOT, stockfish: str | None = None, threads: int | None = None,
+                 hash_mb: int | None = None, background: bool = True):
         self.folder = folder
-        self.stockfish, self.threads, self.hash_mb = stockfish, threads, hash_mb
+        self.stockfish = stockfish
+        self.threads = threads or default_threads()
+        self.hash_mb = hash_mb or default_hash_mb()
         self._ev = None
         self._games: dict[tuple, Any] = {}
         self._opp = None
         self._opp_key = None
-        self.lock = threading.Lock()
+        self._student = None
+        self._books: dict[tuple, Any] = {}
+        self.lock = threading.Lock()              # one search at a time on the Stockfish process
+        self._results: OrderedDict[tuple, dict] = OrderedDict()
+        self._cancel = threading.Event()
+        self._cv = threading.Condition()
+        self._queue: list[_Job] = []
+        self._running: tuple | None = None
+        self._fg_waiting = 0
+        self._closed = False
+        self.background = background
+        self._worker: threading.Thread | None = None
 
     # ------------------------------------------------------------------ games
     def _path(self, pgn: str) -> Path:
@@ -149,46 +201,239 @@ class V2Analyzer:
             self._ev = Evaluator(self.stockfish, self.threads, self.hash_mb)
         return self._ev
 
+    def _book_table(self, pgn: str, player: str):
+        """The player's own moves per position, read from the PGN once (it took seconds per game switch)."""
+        pg = self.games(pgn, player)
+        key = (pgn, player.lower(), id(pg))
+        if key not in self._books:
+            from opponent_model import PersonalBook
+            book = PersonalBook(None, 1.0).add_many((p.fen, p.move) for p in pg.positions() if p.mover_is_player)
+            self._books = {key: book.table}
+        return self._books[key]
+
+    def _base_model(self, opp_elo: int, my_elo: int, tc: str | None):
+        """The s6v2 network is loaded once; a new rating or time control only changes its inputs."""
+        from student.encode import parse_tc
+        from student.policy import DEFAULT_MODEL, StudentPolicy
+        if self._student is None:
+            self._student = StudentPolicy(DEFAULT_MODEL, opp_elo=opp_elo, my_elo=my_elo, tc=tc, device="cpu")
+        st = self._student
+        st.opp_elo, st.my_elo = opp_elo, my_elo
+        st.base, st.inc = parse_tc(tc)
+        st._cache.clear(); st._wdl.clear()
+        return st
+
     def _opponent(self, pgn: str | None, player: str | None, opp_elo: int, my_elo: int, tc: str | None,
                   book_k: float = 4.0):
         key = (pgn, (player or "").lower(), opp_elo, my_elo, tc, book_k)
         if key != self._opp_key:
             from opponent_model import PersonalBook
-            from student.policy import DEFAULT_MODEL, StudentPolicy
-            base = StudentPolicy(DEFAULT_MODEL, opp_elo=opp_elo, my_elo=my_elo, tc=tc, device="cpu")
+            base = self._base_model(opp_elo, my_elo, tc)
             opp = base
             if pgn and player and book_k > 0:
-                pg = self.games(pgn, player)
-                rows = [(p.fen, p.move) for p in pg.positions() if p.mover_is_player]
-                opp = PersonalBook(base, book_k).add_many(rows)
+                opp = PersonalBook(base, book_k)
+                opp.table = self._book_table(pgn, player)
             self._opp, self._opp_key = opp, key
         return self._opp
 
-    def analyse(self, board: chess.Board, *, pgn: str | None, player: str | None, opp_elo: int | None,
-                my_elo: int | None, tc: str | None, depth: str = "normal", opp_clock: float | None = None,
-                my_clock: float | None = None, plies: int = 1) -> dict[str, Any]:
-        if board.is_game_over():
-            raise ValueError("The game is over in this position.")
+    def _resolve(self, pgn, player, opp_elo, my_elo):
         if opp_elo is None and pgn and player:
             opp_elo = self.games(pgn, player).median_elo
         opp_elo = opp_elo or 1500
-        my_elo = my_elo or opp_elo
-        with self.lock:
-            ev = self._evaluator()
-            opp = self._opponent(pgn, player, opp_elo, my_elo, tc)
-            base = getattr(opp, "base", opp)
-            if hasattr(base, "set_clocks"):
-                base.set_clocks(opp_clock, my_clock, None)
-            settings = Settings(root_depth=DEPTHS.get(depth, 18), plies=plies)
-            eng = FrictionEngine(ev, opp, settings, tc=tc)    # loads models/risk_calibration.json if present
-            d = eng.choose(board)
-        return summarise(d, board, opp_elo=opp_elo, my_elo=my_elo, tc=tc, player=player,
+        return opp_elo, my_elo or opp_elo
+
+    @staticmethod
+    def _key(board: chess.Board, kw: dict) -> tuple:
+        # the position plus the last 8 moves (the model reads the history) plus every input that changes the answer
+        hist = tuple(m.uci() for m in board.move_stack[-8:])
+        return (board.fen(), hist, kw["pgn"], (kw["player"] or "").lower(), kw["opp_elo"], kw["my_elo"], kw["tc"],
+                kw["depth"], kw["opp_clock"], kw["my_clock"], kw["plies"])
+
+    def _compute(self, board: chess.Board, kw: dict) -> dict[str, Any]:
+        """Run the engine. Caller holds self.lock."""
+        ev = self._evaluator()
+        opp = self._opponent(kw["pgn"], kw["player"], kw["opp_elo"], kw["my_elo"], kw["tc"])
+        base = getattr(opp, "base", opp)
+        if hasattr(base, "set_clocks"):
+            base.set_clocks(kw["opp_clock"], kw["my_clock"], None)
+        settings = Settings(root_depth=DEPTHS.get(kw["depth"], 18), plies=kw["plies"])
+        eng = FrictionEngine(ev, opp, settings, tc=kw["tc"])    # loads models/risk_calibration.json if present
+        d = eng.choose(board)
+        return summarise(d, board, opp_elo=kw["opp_elo"], my_elo=kw["my_elo"], tc=kw["tc"], player=kw["player"],
                          calibrated=eng.risk_cal is not None)
 
+    def _store(self, key: tuple, res: dict) -> None:
+        self._results[key] = res
+        self._results.move_to_end(key)
+        while len(self._results) > 500:
+            self._results.popitem(last=False)
+
+    def _args(self, board, pgn, player, opp_elo, my_elo, tc, depth, opp_clock, my_clock, plies):
+        if board.is_game_over():
+            raise ValueError("The game is over in this position.")
+        opp_elo, my_elo = self._resolve(pgn, player, opp_elo, my_elo)
+        return dict(pgn=pgn, player=player, opp_elo=opp_elo, my_elo=my_elo, tc=tc, depth=depth,
+                    opp_clock=opp_clock, my_clock=my_clock, plies=plies)
+
+    def cached(self, board: chess.Board, **kw) -> dict[str, Any] | None:
+        """The finished result for this position and settings, if there is one (no work)."""
+        try:
+            key = self._key(board, self._args(board, **{**_DEFAULT_KW, **kw}))
+        except Exception:
+            return None
+        with self._cv:
+            r = self._results.get(key)
+        return copy.deepcopy(r) if r is not None else None
+
+    def analyse(self, board: chess.Board, *, pgn: str | None, player: str | None, opp_elo: int | None,
+                my_elo: int | None, tc: str | None, depth: str = DEFAULT_DEPTH, opp_clock: float | None = None,
+                my_clock: float | None = None, plies: int = 1) -> dict[str, Any]:
+        t0 = time.time()
+        kw = self._args(board, pgn, player, opp_elo, my_elo, tc, depth, opp_clock, my_clock, plies)
+        key = self._key(board, kw)
+        with self._cv:
+            self._fg_waiting += 1
+            try:
+                while self._running == key:            # the background is on this very position: wait for it
+                    self._cv.wait()
+                hit = self._results.get(key)
+                if hit is None and self._running is not None:
+                    self._cancel.set()                 # a guess is running: stop it, we go first
+            except BaseException:
+                self._fg_waiting -= 1
+                raise
+        try:
+            if hit is None:
+                with self.lock:
+                    self._cancel.clear()
+                    hit = self._results.get(key)
+                    if hit is None:
+                        ev = self._evaluator()
+                        ev.cancel = None               # the real request is never stopped
+                        res = self._compute(board.copy(), kw)
+                        res["seconds"] = round(time.time() - t0, 2)
+                        with self._cv:
+                            self._store(key, res)
+                        hit, fresh = res, True
+                    else:
+                        fresh = False
+            else:
+                fresh = False
+        finally:
+            with self._cv:
+                self._fg_waiting -= 1
+                self._cv.notify_all()
+        out = copy.deepcopy(hit)
+        out["from_cache"] = not fresh
+        out["wait_seconds"] = round(time.time() - t0, 2)
+        return out
+
+    # ------------------------------------------------------------------ background
+    def prefetch(self, items: list[tuple[chess.Board, dict, int]]) -> int:
+        """Analyse these positions in the background, in order, replacing anything still queued.
+        items = (board, settings as analyse() takes them, expand). expand = 0: analyse this position.
+        expand = n > 0: the OPPONENT is to move here; analyse the positions after the model's n likeliest replies.
+        Returns how many jobs were queued (finished ones are skipped)."""
+        if not self.background or self._closed:
+            return 0
+        jobs = []
+        for b, kw, n in items:
+            try:
+                a = self._args(b, **{**_DEFAULT_KW, **kw})
+            except Exception:
+                continue
+            key = self._key(b, a) + (("expand", n),) if n else self._key(b, a)
+            if all(j.key != key for j in jobs):
+                jobs.append(_Job(key, b.copy(), a, n))
+        with self._cv:
+            if self._running is not None and all(j.key != self._running for j in jobs):
+                self._cancel.set()                     # the running guess is no longer wanted
+            self._queue = [j for j in jobs if j.key not in self._results and j.key != self._running]
+            n = len(self._queue)
+            self._cv.notify_all()
+            if n and self._worker is None:
+                self._worker = threading.Thread(target=self._work, name="friction-prefetch", daemon=True)
+                self._worker.start()
+        return n
+
+    def pending(self) -> int:
+        with self._cv:
+            return len(self._queue) + (self._running is not None)
+
+    def _work(self) -> None:
+        from sf_eval import Cancelled
+        while True:
+            with self._cv:
+                while not self._closed and (not self._queue or self._fg_waiting):
+                    self._cv.wait()
+                if self._closed:
+                    return
+                job = self._queue.pop(0)
+                if job.key in self._results:
+                    continue
+                self._running = job.key
+                self._cancel.clear()
+            try:
+                with self.lock:
+                    with self._cv:
+                        go = not self._fg_waiting and not self._cancel.is_set()
+                    if go and job.expand:
+                        children = self._likely_children(job)
+                        with self._cv:
+                            have = {j.key for j in self._queue}
+                            self._queue[:0] = [c for c in children if c.key not in self._results and c.key not in have]
+                    elif go:
+                        ev = self._evaluator()
+                        ev.cancel = self._cancel
+                        try:
+                            res = self._compute(job.board, job.kwargs)
+                            with self._cv:
+                                self._store(job.key, res)
+                        finally:
+                            ev.cancel = None
+                    else:
+                        raise Cancelled()
+            except Cancelled:
+                with self._cv:                         # put it back unless something newer replaced the queue
+                    if job.key not in self._results and self._fg_waiting and all(j.key != job.key for j in self._queue):
+                        self._queue.insert(0, job)
+            except Exception:
+                traceback.print_exc()                  # a guess failed: the real request will show the error
+            finally:
+                with self._cv:
+                    self._running = None
+                    self._cv.notify_all()
+
+    def _likely_children(self, job: _Job) -> list[_Job]:
+        """Positions after the opponent's likeliest replies (caller holds self.lock)."""
+        kw = job.kwargs
+        opp = self._opponent(kw["pgn"], kw["player"], kw["opp_elo"], kw["my_elo"], kw["tc"])
+        base = getattr(opp, "base", opp)
+        if hasattr(base, "set_clocks"):
+            base.set_clocks(kw["opp_clock"], kw["my_clock"], None)
+        dist = opp.predict(job.board)
+        out = []
+        for m, _ in sorted(dist.items(), key=lambda kv: kv[1], reverse=True)[:job.expand]:
+            b = job.board.copy(); b.push(m)
+            if not b.is_game_over():
+                ckw = {**kw, "opp_clock": None, "my_clock": None}   # the app forgets clocks once a move is made
+                out.append(_Job(self._key(b, ckw), b, ckw))
+        return out
+
     def close(self) -> None:
-        if self._ev is not None:
-            self._ev.close()
-            self._ev = None
+        with self._cv:
+            self._closed = True
+            self._queue = []
+            self._cancel.set()
+            self._cv.notify_all()
+        with self.lock:
+            if self._ev is not None:
+                self._ev.close()
+                self._ev = None
+
+
+_DEFAULT_KW = dict(pgn=None, player=None, opp_elo=None, my_elo=None, tc=None, depth=DEFAULT_DEPTH,
+                   opp_clock=None, my_clock=None, plies=1)
 
 
 def summarise(d, board: chess.Board, **context) -> dict[str, Any]:
