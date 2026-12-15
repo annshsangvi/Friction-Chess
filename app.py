@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import queue
 import threading
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ import chess
 import chess.pgn
 import chess.svg
 from flask import Flask, Response, jsonify, render_template_string, request, stream_with_context
+from werkzeug.exceptions import HTTPException
 
 from advisor import recommend_moves
 from download_opponent import download_and_profile_opponent
@@ -174,6 +176,16 @@ def _game_status(board: chess.Board) -> str:
     return f"{turn} to move{check_note}"
 
 
+# python-chess 1.x has chess.svg.Arrow; 2.x moved it to chess.pgn.Arrow. Plain (from, to) tuples work in both.
+_ARROW_CLS = getattr(chess.svg, "Arrow", None) or getattr(chess.pgn, "Arrow", None)
+
+
+def _arrow(mv: chess.Move, color: str) -> Any:
+    if _ARROW_CLS is None:
+        return (mv.from_square, mv.to_square)
+    return _ARROW_CLS(mv.from_square, mv.to_square, color=color)
+
+
 def _render_state(selected_sq: int | None = None, error: str | None = None) -> dict[str, Any]:
     board = SESSION.board
     last_move = board.peek() if board.move_stack else None
@@ -189,12 +201,14 @@ def _render_state(selected_sq: int | None = None, error: str | None = None) -> d
     v2_result = SESSION.last_v2
     arrows = []
     if v2_result and v2_result.get("fen") == board.fen():
-        mv = chess.Move.from_uci(v2_result["move"])
-        arrows.append(chess.pgn.Arrow(mv.from_square, mv.to_square, color="#38bdf8cc"))
-        if not v2_result["same_as_best"]:
-            best = next(c for c in v2_result["candidates"] if c["san"] == v2_result["best"])
-            bm = chess.Move.from_uci(best["uci"])
-            arrows.append(chess.pgn.Arrow(bm.from_square, bm.to_square, color="#94a3b866"))
+        try:
+            mv = chess.Move.from_uci(v2_result["move"])
+            arrows.append(_arrow(mv, "#38bdf8cc"))
+            if not v2_result["same_as_best"]:
+                best = next(c for c in v2_result["candidates"] if c["san"] == v2_result["best"])
+                arrows.append(_arrow(chess.Move.from_uci(best["uci"]), "#94a3b866"))
+        except Exception:      # arrows are decoration: never let them break the board
+            arrows = []
 
     svg_markup = chess.svg.board(
         board,
@@ -833,17 +847,34 @@ HTML_TEMPLATE = """<!doctype html>
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload || {})
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({ error: `Server error ${res.status} (details in the Terminal)` }));
         selectedSquare = null;
-        renderState(data);
+        if (data.svg) renderState(data); else showError(data.error || `Server error ${res.status}`);
+      } catch (e) {
+        showError(`Could not reach the app: ${e}. Is the Terminal running it still open?`);
       } finally {
         busy = false;
       }
     }
 
+    function showError(msg) {
+      errorBanner.style.display = "block";
+      errorBanner.textContent = msg;
+      if (state) statusText.textContent = state.status;
+      const n = document.getElementById("v2-notice");
+      if (n) { n.style.display = "block"; n.textContent = msg; }
+    }
+
+    async function getState(url) {
+      try {
+        const res = await fetch(url);
+        const data = await res.json().catch(() => ({ error: `Server error ${res.status}` }));
+        if (data.svg) renderState(data); else showError(data.error || `Server error ${res.status}`);
+      } catch (e) { showError(`Could not reach the app: ${e}`); }
+    }
+
     async function loadInitial() {
-      const res = await fetch("/api/state");
-      renderState(await res.json());
+      await getState("/api/state");
     }
 
     boardSvg.addEventListener("click", async (ev) => {
@@ -853,15 +884,13 @@ HTML_TEMPLATE = """<!doctype html>
 
       if (!selectedSquare) {
         selectedSquare = sq;
-        const res = await fetch(`/api/state?selected=${encodeURIComponent(sq)}`);
-        renderState(await res.json());
+        await getState(`/api/state?selected=${encodeURIComponent(sq)}`);
         return;
       }
 
       if (selectedSquare === sq) {
         selectedSquare = null;
-        const res = await fetch("/api/state");
-        renderState(await res.json());
+        await getState("/api/state");
         return;
       }
 
@@ -871,8 +900,7 @@ HTML_TEMPLATE = """<!doctype html>
 
       if (!state.legal_moves.includes(moveStr)) {
         selectedSquare = sq;
-        const res = await fetch(`/api/state?selected=${encodeURIComponent(sq)}`);
-        renderState(await res.json());
+        await getState(`/api/state?selected=${encodeURIComponent(sq)}`);
         return;
       }
 
@@ -1023,6 +1051,7 @@ HTML_TEMPLATE = """<!doctype html>
       if (c.opp_elo != null) v2.oppElo.value = c.opp_elo;
       if (c.my_elo != null) v2.myElo.value = c.my_elo;
       if (c.tc != null) v2.tc.value = c.tc;
+      notice = notice || s.error;
       v2.notice.style.display = notice ? "block" : "none";
       v2.notice.textContent = notice || "";
 
@@ -1066,7 +1095,7 @@ HTML_TEMPLATE = """<!doctype html>
 
     async function v2Post(url, payload) {
       const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-      return res.json();
+      return res.json().catch(() => ({ error: `Server error ${res.status} (details in the Terminal)` }));
     }
 
     async function loadV2Position() {
@@ -1076,9 +1105,8 @@ HTML_TEMPLATE = """<!doctype html>
         const data = await v2Post("/api/v2/position", { ...v2Cfg(), opp_elo: "", my_elo: "", tc: "",
                                                         game: Number(v2.game.value), ply: Number(v2.ply.value) });
         selectedSquare = null;
-        renderState(data);
-        renderV2(data, data.notice);
-      } finally { busy = false; }
+        if (data.svg) { renderState(data); renderV2(data, data.notice); } else showError(data.error || "Server error");
+      } catch (e) { showError(`Could not reach the app: ${e}`); } finally { busy = false; }
     }
 
     document.getElementById("v2-load-games").addEventListener("click", async () => {
@@ -1096,7 +1124,7 @@ HTML_TEMPLATE = """<!doctype html>
     document.getElementById("v2-ply-next").addEventListener("click", () => { v2.ply.value = Math.min(Number(v2.ply.max), Number(v2.ply.value) + 1); v2.plyVal.textContent = v2.ply.value; loadV2Position(); });
 
     document.getElementById("v2-analyze").addEventListener("click", async () => {
-      if (busy) return;
+      if (busy) { showError("Still busy with the last request: wait a moment and click again."); return; }
       const btn = document.getElementById("v2-analyze");
       btn.disabled = true; btn.textContent = "Thinking (10-60s)...";
       try { await apiPost("/api/v2/analyze", v2Cfg()); }
@@ -1445,8 +1473,18 @@ def api_v2_analyze() -> Any:
         except FileNotFoundError as exc:
             error = f"{exc}. Run  bash student/run_app_mac.sh  once to fetch the model and find Stockfish."
         except Exception as exc:
+            traceback.print_exc()
             error = f"{type(exc).__name__}: {exc}"
         return jsonify(_render_state(error=error))
+
+
+@app.errorhandler(Exception)
+def _api_error(exc: Exception) -> Any:
+    """Any crash comes back as JSON with the message, so the page can show it (full traceback in the Terminal)."""
+    if isinstance(exc, HTTPException):
+        return exc
+    traceback.print_exc()
+    return jsonify({"error": f"Server error: {type(exc).__name__}: {exc} (details in the Terminal)"}), 500
 
 
 if __name__ == "__main__":
