@@ -265,7 +265,7 @@ class V2Analyzer:
     def _store(self, key: tuple, res: dict) -> None:
         self._results[key] = res
         self._results.move_to_end(key)
-        while len(self._results) > 500:
+        while len(self._results) > 3000:      # a prep tree is a few hundred positions
             self._results.popitem(last=False)
 
     def _args(self, board, pgn, player, opp_elo, my_elo, tc, depth, opp_clock, my_clock, plies):
@@ -419,6 +419,35 @@ class V2Analyzer:
                 ckw = {**kw, "opp_clock": None, "my_clock": None}   # the app forgets clocks once a move is made
                 out.append(_Job(self._key(b, ckw), b, ckw))
         return out
+
+    # ------------------------------------------------------------------ prep trees (prep/prep_tree.py)
+    def reply_probs(self, board: chess.Board, **kw) -> dict:
+        """The opponent model's reply probabilities here (the target player to move)."""
+        a = self._args(board, **{**_DEFAULT_KW, **kw})
+        with self.lock:
+            opp = self._opponent(a["pgn"], a["player"], a["opp_elo"], a["my_elo"], a["tc"])
+            base = getattr(opp, "base", opp)
+            if hasattr(base, "set_clocks"):
+                base.set_clocks(a["opp_clock"], a["my_clock"], None)
+            return dict(opp.predict(board))
+
+    def best_reply(self, board: chess.Board, depth: int = 12):
+        """Stockfish's best move for the side to move (cached by the evaluator)."""
+        if board.is_game_over():
+            return None
+        with self.lock:
+            lines = self._evaluator().analyse(board, 1, depth)
+        return lines[0].move if lines else None
+
+    def seed(self, board: chess.Board, result: dict, **kw) -> None:
+        """Store a finished result (e.g. from a saved prep tree) so asking for that position is instant."""
+        try:
+            key = self._key(board, self._args(board, **{**_DEFAULT_KW, **kw}))
+        except Exception:
+            return
+        with self._cv:
+            if key not in self._results:
+                self._store(key, copy.deepcopy(result))
 
     def close(self) -> None:
         with self._cv:

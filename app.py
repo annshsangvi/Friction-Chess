@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import queue
 import threading
+import time
 import traceback
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from download_opponent import download_and_profile_opponent
 from friction_engine import STRICT_MAX_CPL_LOSS, load_weakness_profile, select_friction_move
 from stockfish_wrapper import StockfishEvaluator
 import v2_web
+from prep.prep_tree import Budget, PrepTree, TreeBuilder, TreeSettings, to_pgn
 
 app = Flask(__name__)
 
@@ -57,6 +59,10 @@ class GameSession:
                                        "depth": v2_web.DEFAULT_DEPTH, "opp_clock": None, "my_clock": None,
                                        "player_color": None, "game": None, "ply": None}
         self.last_v2: dict[str, Any] | None = None
+        # prep trees (prep/prep_tree.py): lines worked out ahead; the app answers from them while the game follows them
+        self.prep_trees: list[PrepTree] = []
+        self.prep_job: dict[str, Any] = {"running": False}
+        self._prep_stop = threading.Event()
         self._load_default_profile()
 
     def _load_default_profile(self) -> None:
@@ -160,10 +166,83 @@ class GameSession:
                 pass
         self.v2.prefetch(items)
 
+    # ------------------------------------------------------------------ prep trees
+    def prep_recommend(self, board: chess.Board | None = None) -> dict[str, Any] | None:
+        """The tree's move and lines for this position, from the newest loaded tree that has it; None = not in a tree."""
+        board = board or self.board
+        for t in reversed(self.prep_trees):
+            rec = t.recommend(board)
+            if rec:
+                rec["tree"] = t.tree.get("meta", {}).get("name")
+                return rec
+        return None
+
+    def start_prep(self, settings: TreeSettings) -> None:
+        if self.prep_job.get("running"):
+            raise RuntimeError("A prep tree is already being built: stop it first.")
+        board = self.board.copy()
+        if board.is_game_over():
+            raise ValueError("The game is over in this position.")
+        root_kw = self.v2_kwargs()
+        kw = {**root_kw, "opp_clock": None, "my_clock": None}     # as the app asks after a move is made
+        root_fen = board.fen()
+        self._prep_stop.clear()
+        job = self.prep_job = {"running": True, "decisions": 0, "where": "", "error": None, "started": time.time(),
+                               "max": settings.max_decisions, "file": None}
+
+        def decide(b: chess.Board) -> dict[str, Any]:
+            return self.v2.analyse(b, **(root_kw if b.fen() == root_fen else kw))
+
+        def progress(n: int, where: str) -> None:
+            job.update(decisions=n, where=where)
+
+        def run() -> None:
+            try:
+                tb = TreeBuilder(decide, lambda b: self.v2.reply_probs(b, **kw), self.v2.best_reply, settings,
+                                 progress=progress, stop=self._prep_stop.is_set)
+                name = f"{kw['player'] or 'general'} after {' '.join(self.san_history[-6:]) or 'start'}"
+                tree = tb.build(board, meta={**kw, "name": name, "built": time.strftime("%Y-%m-%d %H:%M")})
+                pt = PrepTree(tree)
+                out = WORKSPACE_DIR / "results" / "prep" / (kw["player"] or "general")
+                out.mkdir(parents=True, exist_ok=True)
+                f = out / f"app_{time.strftime('%Y%m%d_%H%M%S')}.json"
+                pt.save(f)
+                f.with_suffix(".pgn").write_text(to_pgn(tree, {"Event": name}) + "\n")
+                self.prep_trees.append(pt)
+                job["file"] = str(f.relative_to(WORKSPACE_DIR))
+            except Budget:
+                job["error"] = "Stopped before the tree was finished (nothing saved)."
+            except Exception as exc:
+                traceback.print_exc()
+                job["error"] = f"{type(exc).__name__}: {exc}"
+            finally:
+                job["running"] = False
+                job["seconds"] = round(time.time() - job["started"])
+
+        threading.Thread(target=run, name="prep-tree", daemon=True).start()
+
+    def load_prep(self) -> int:
+        """Load every saved tree for the current player (results/prep/<player>/*.json)."""
+        player = self.v2_cfg.get("player") or "general"
+        folder = WORKSPACE_DIR / "results" / "prep" / player
+        paths = sorted(folder.glob("*.json")) if folder.is_dir() else []
+        trees = []
+        for p in paths:
+            t = PrepTree.load(p)
+            t.tree.setdefault("meta", {}).setdefault("name", p.stem)
+            trees.append(t)
+        self.prep_trees = trees
+        return len(trees)
+
     def run_engine_turn(self) -> None:
         if self.board.is_game_over() or self.board.turn == self.human_color:
             return
         if self.engine_version == "v2":
+            rec = self.prep_recommend()
+            if rec:        # the game is following a prep tree: play its move at once (same move as v2's pick)
+                self.last_v2 = {**rec["decision"], "played": True, "from_cache": True, "from_tree": True}
+                self.push_move(chess.Move.from_uci(rec["move"]))
+                return
             result = self.run_v2()
             result["played"] = True
             self.push_move(chess.Move.from_uci(result["move"]))
@@ -266,6 +345,14 @@ def _render_state(selected_sq: int | None = None, error: str | None = None) -> d
         except Exception:      # arrows are decoration: never let them break the board
             arrows = []
 
+    prep = None
+    try:
+        prep = SESSION.prep_recommend(board) if SESSION.prep_trees and not board.is_game_over() else None
+        if prep:
+            arrows.append(_arrow(chess.Move.from_uci(prep["move"]), "#22c55ecc"))
+    except Exception:
+        traceback.print_exc()
+
     svg_markup = chess.svg.board(
         board,
         orientation=SESSION.human_color,
@@ -311,6 +398,9 @@ def _render_state(selected_sq: int | None = None, error: str | None = None) -> d
         "v2_result": v2_result,
         "v2_ready": v2_ready,
         "v2_pgns": v2_web.list_pgns(WORKSPACE_DIR),
+        "prep": prep,
+        "prep_job": SESSION.prep_job,
+        "prep_trees": len(SESSION.prep_trees),
         "error": error,
     }
 
@@ -686,6 +776,25 @@ HTML_TEMPLATE = """<!doctype html>
         </div>
       </div>
 
+      <div class="card" id="prep-card">
+        <h1 style="font-size:1.1rem;">Prep tree: friction lines</h1>
+        <div class="hint" style="margin-top:0;">Works out lines ahead from this position (you to move): at your turns
+          the v2 friction move, at the player's turns their likely replies plus Stockfish's best reply. While the
+          game stays in the tree, the next move shows up at once (green arrow). If they leave it, the v2 engine
+          takes over as usual. A tree takes about 10 to 40 minutes; you can keep using the app meanwhile.</div>
+        <div class="btn-row" style="margin-top:8px;">
+          <button class="primary" id="prep-build">Build prep tree from here</button>
+          <button id="prep-stop">Stop</button>
+          <button id="prep-load">Load saved trees</button>
+        </div>
+        <div class="controls" style="margin-top:6px;">
+          <div class="control-group"><label for="prep-moves">Your moves per line</label><input type="number" id="prep-moves" value="5" min="1" max="8" /></div>
+          <div class="control-group"><label for="prep-lines">Lines (A, B, C...)</label><input type="number" id="prep-lines" value="3" min="1" max="6" /></div>
+        </div>
+        <div id="prep-status" style="font-size:0.84rem;color:var(--muted);margin-top:6px;"></div>
+        <div id="prep-lines-box" style="display:none;margin-top:8px;"></div>
+      </div>
+
       <div class="card" id="advisor-card" style="display:none;">
         <h1 style="font-size:1.1rem;">Advisor Recommendations (Your Turn)</h1>
         <div id="advisor-summary" style="font-size:0.84rem;color:var(--muted);margin-bottom:8px;"></div>
@@ -842,6 +951,7 @@ HTML_TEMPLATE = """<!doctype html>
 
       document.getElementById("move-history").textContent = formatHistory(state.history);
       renderV2(state, null);
+      renderPrep(state.prep, state.prep_job, state.prep_trees);
 
       const t = state.telemetry;
       if (!t) {
@@ -1216,6 +1326,58 @@ HTML_TEMPLATE = """<!doctype html>
 
     document.getElementById("engine-select").addEventListener("change", pushSettings);
 
+    // ---------------------------------------------------------------- prep tree
+    function renderPrep(rec, job, trees) {
+      const st = document.getElementById("prep-status");
+      job = job || {};
+      let msg = trees ? `${trees} tree(s) loaded. ` : "";
+      if (job.running) msg += `Building: ${job.decisions} of up to ${job.max} friction decisions (${esc(job.where)})...`;
+      else if (job.error) msg += job.error;
+      else if (job.file) msg += `Finished in ${job.seconds}s, saved to ${esc(job.file)} (.pgn next to it opens in any chess program).`;
+      if (trees && !rec) msg += " This position is not in a loaded tree: use the v2 engine above.";
+      st.textContent = msg;
+      const box = document.getElementById("prep-lines-box");
+      if (!rec) { box.style.display = "none"; return; }
+      box.style.display = "block";
+      const who = (state.v2_cfg && state.v2_cfg.player) || "the opponent";
+      box.innerHTML = `<div style="margin-bottom:6px;"><strong>Tree says: play ${esc(rec.san)}</strong> (line ${esc(rec.lines[0].line)}).</div>` +
+        rec.lines.map(l => `<div style="border-top:1px solid var(--border);padding:6px 0;">
+          <div><strong>Line ${esc(l.line)}: ${esc(l.san)}</strong>
+            <span style="color:var(--muted)">friction along the line ${pct(l.friction)}, expected serious mistakes by ${esc(who)} ${l.errors.toFixed(2)}</span></div>
+          <div style="font-size:0.82rem;">${esc(l.main_line)} <span style="color:var(--muted)">(${pct(l.main_line_prob)} likely all the way)</span></div>
+          <div style="font-size:0.8rem;color:var(--muted);">${l.branches.map(b =>
+            `if ${esc(b.san)} ${Math.round(100 * b.prob)}%${b.kind.includes("best") ? " (Stockfish's best)" : ""}: ${esc(b.answer || "end of tree")}`).join(" &middot; ")}</div>
+        </div>`).join("") +
+        `<div class="hint">Friction along the line = winning chances ${esc(who)} is expected to give away over the whole line. Lines are ordered by the v2 engine's own choice, so line A's first move is the v2 friction move.</div>`;
+    }
+
+    function prepCfg() {
+      return { ...v2Cfg(), our_moves: document.getElementById("prep-moves").value,
+               root_lines: document.getElementById("prep-lines").value };
+    }
+    document.getElementById("prep-build").addEventListener("click", async () => {
+      const data = await v2Post("/api/prep/build", prepCfg());
+      if (data.svg) renderState(data); else showError(data.error || "Server error");
+    });
+    document.getElementById("prep-stop").addEventListener("click", () => v2Post("/api/prep/stop", {}));
+    document.getElementById("prep-load").addEventListener("click", async () => {
+      const data = await v2Post("/api/prep/load", v2Cfg());
+      if (data.svg) { renderState(data); if (data.notice) document.getElementById("prep-status").textContent = data.notice; }
+      else showError(data.error || "Server error");
+    });
+    let prepWasRunning = false;
+    setInterval(async () => {
+      if (busy || document.hidden) return;
+      try {
+        const r = await fetch("/api/prep/status");
+        if (!r.ok) return;
+        const d = await r.json();
+        renderPrep(d.prep, d.job, d.trees);
+        if (prepWasRunning && !d.job.running) getState("/api/state");   // tree finished: redraw with its arrow
+        prepWasRunning = d.job.running;
+      } catch (e) { /* server restarting: ignore */ }
+    }, 3000);
+
     loadInitial();
   </script>
 </body>
@@ -1569,6 +1731,51 @@ def api_v2_ready() -> Any:
     if SESSION.engine_version == "v2" and not board.is_game_over():
         ready = SESSION.v2.cached(board, **SESSION.v2_kwargs()) is not None
     return jsonify({"ready": ready, "pending": SESSION.v2.pending()})
+
+
+@app.route("/api/prep/build", methods=["POST"])
+def api_prep_build() -> Any:
+    """Build a prep tree from the current position in the background (you are the side to move)."""
+    data = request.get_json(silent=True) or {}
+    with SESSION.lock:
+        _apply_v2_cfg(data)
+        st = TreeSettings()
+        for k in ("our_moves", "root_lines", "max_decisions"):
+            if data.get(k) not in (None, ""):
+                setattr(st, k, int(data[k]))
+        try:
+            SESSION.start_prep(st)
+        except Exception as exc:
+            return jsonify(_render_state(error=str(exc))), 400
+        return jsonify(_render_state())
+
+
+@app.route("/api/prep/stop", methods=["POST"])
+def api_prep_stop() -> Any:
+    SESSION._prep_stop.set()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/prep/load", methods=["POST"])
+def api_prep_load() -> Any:
+    data = request.get_json(silent=True) or {}
+    with SESSION.lock:
+        _apply_v2_cfg(data)
+        try:
+            n = SESSION.load_prep()
+        except Exception as exc:
+            return jsonify(_render_state(error=f"Could not load trees: {exc}")), 400
+        note = f"Loaded {n} prep tree(s) for {SESSION.v2_cfg.get('player') or 'general'}." if n else \
+            "No saved prep trees for this player yet (results/prep/<player>/)."
+        return jsonify({**_render_state(), "notice": note})
+
+
+@app.route("/api/prep/status")
+def api_prep_status() -> Any:
+    """Cheap poll (no session lock): build progress and the tree's answer for the current position."""
+    board = SESSION.board.copy()
+    rec = SESSION.prep_recommend(board) if SESSION.prep_trees and not board.is_game_over() else None
+    return jsonify({"job": SESSION.prep_job, "prep": rec, "trees": len(SESSION.prep_trees)})
 
 
 @app.errorhandler(Exception)

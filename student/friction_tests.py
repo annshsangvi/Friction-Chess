@@ -155,6 +155,13 @@ def versions(a):
 
 def make_engine(a, version=None):
     """(engine class, settings): v2 looks one opponent reply ahead, v4 searches lines two opponent decisions deep."""
+    if (version or versions(a)[0]) == "tree":
+        sys.path.insert(0, str(ROOT))
+        from prep.tree_rank import SettingsTree, TreeRankEngine
+        return TreeRankEngine, SettingsTree(root_depth=a.root_depth, reply_depth=a.reply_depth,
+                                            inner_depth=a.inner_depth, tree_moves=a.tree_moves,
+                                            tree_lines=a.tree_lines, tree_replies=a.tree_replies,
+                                            tree_min_reach=a.tree_min_reach)
     if (version or versions(a)[0]) == "v4":
         from friction_v4 import LineSearchEngine, SettingsV4
         return LineSearchEngine, SettingsV4(root_depth=a.root_depth, reply_depth=a.reply_depth,
@@ -251,7 +258,9 @@ def run_replay(a):
                 for v in todo:
                   Engine, settings = engines[v]
                   pol = student_for(a.student, g, k, a.offset)
-                  eng = Engine(ev, pol, settings, tc=g["tc"]) if v == "v2" else Engine(ev, pol, settings)
+                  eng = Engine(ev, pol, settings, tc=g["tc"]) if v in ("v2", "tree") else Engine(ev, pol, settings)
+                  if v == "tree":
+                      eng.only_if_sound = real     # the tree pick can only change a group when the real move is sound
                   d = eng.choose(board)
                   cands = {c.uci: c for c in d.candidates}
                   rc = cands.get(real.uci())
@@ -363,7 +372,7 @@ def needed_per_group(rows, half_width=5.0):
 
 
 def write_compare_report(by_version, out):
-    """v2 vs v4 on the same positions: which engine's friction picks drew more of the players' mistakes."""
+    """Two engines (v2 vs v4, or v2 vs tree) on the same positions: whose friction picks drew more player mistakes."""
     out.mkdir(parents=True, exist_ok=True)
     vs = list(by_version)
     sums = {v: replay_summary(rows) for v, rows in by_version.items()}
@@ -402,7 +411,7 @@ def write_compare_report(by_version, out):
             "after Stockfish's best. The better engine is the one with the bigger difference.")
     parts = [(f"<p class='big'>{html.escape(verdict)}</p><p>{html.escape(note)}</p>", verdict + "\n\n" + note + "\n"),
              ("<h2>Side by side</h2>" + table(head, rr), "## Side by side\n\n" + md_table(head, rr))]
-    write(out, "Replay test: v2 vs v4 friction engine on the same positions", parts)
+    write(out, f"Replay test: {' vs '.join(vs)} friction engine on the same positions", parts)
 
 
 # ---------------------------------------------------------------- test 2: stand-in match
@@ -810,11 +819,16 @@ def main(argv=None):
     ap.add_argument("--root-depth", type=int, default=16)
     ap.add_argument("--reply-depth", type=int, default=12)
     ap.add_argument("--engine-version", default="v2",
-                    help="v2 = one opponent reply ahead; v4 = line search, two decisions deep; 'v2,v4' = both on the same positions/openings")
+                    help="v2 = one opponent reply ahead; v4 = line search, two decisions deep; tree = prep-tree line value "
+                         "(prep/tree_rank.py); 'v2,v4' or 'v2,tree' = both on the same positions/openings")
     ap.add_argument("--max-hours", type=float, default=0, help="stop cleanly after this many hours (0 = no limit)")
     ap.add_argument("--filter-depth", type=int, default=0,
                     help="replay: cheap Stockfish depth to skip positions that can never be compared (0 = off)")
-    ap.add_argument("--inner-depth", type=int, default=12, help="v4: Stockfish depth inside the lines")
+    ap.add_argument("--inner-depth", type=int, default=12, help="v4 / tree: Stockfish depth inside the lines")
+    ap.add_argument("--tree-moves", type=int, default=3, help="tree: our decisions per line, root included")
+    ap.add_argument("--tree-lines", type=int, default=3, help="tree: root moves compared")
+    ap.add_argument("--tree-replies", type=int, default=3, help="tree: their replies followed per turn")
+    ap.add_argument("--tree-min-reach", type=float, default=0.10, help="tree: drop branches less likely than this")
     ap.add_argument("--judge-depth", type=int, default=14, help="Stockfish depth used to grade moves")
     ap.add_argument("--offset", type=int, default=0, help="rating offset added for the models (e.g. Chess.com -> Lichess)")
     ap.add_argument("--seed", type=int, default=0)
