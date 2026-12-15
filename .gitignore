@@ -29,3 +29,6 @@ __pycache__/
 .DS_Store# benchmark data and results (TWIC is personal use only)
 bench_data/
 bench_results/
+
+# fitted on players' games (risk calibration, downloaded models)
+models/
