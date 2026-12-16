@@ -171,7 +171,7 @@ class FakeSF:
 
 def make_cached(tmp_path, sf):
     ev = CachedEvaluator.__new__(CachedEvaluator)
-    ev.engine, ev._value_cache, ev._lines_cache, ev.calls = sf, {}, {}, 0
+    ev.engine, ev._value_cache, ev._lines_cache, ev.calls, ev.cancel = sf, {}, {}, 0, None
     ev.disk = DiskCache(tmp_path)
     return ev
 
